@@ -1,0 +1,79 @@
+# =============================================================================
+# Model File Integrity Hashes — SHA-256
+# Generated: 2026-05-29
+# Location: ~/.hermes/models/
+# =============================================================================
+# All paths are relative to MODEL_DIR (default: ~/.hermes/models/).
+# Verify: cd $MODEL_DIR && sha256sum -c model-hashes.sha256
+# =============================================================================
+
+# === WEIGHT FILES (.bin / .safetensors) ===
+
+# --- stmnk--codet5-small-code-summarization-python (PRIORITY MODEL, fine-tuned) ---
+# File: pytorch_model.bin | Size: 231 MB (242,135,126 bytes)
+ba36c9ba08e27d2bb5c399635c8021b1a61e536d5a70932ed8fd5cd6dba5c7d2  stmnk--codet5-small-code-summarization-python/pytorch_model.bin
+
+# --- Salesforce--codet5p-220m-fixed (pre-trained fallback) ---
+# File: pytorch_model.bin | Size: 426 MB (446,771,872 bytes)
+27d09f5323c322333d0d846d701e865f9663ee58b5aaf201092f0ca518d067f0  Salesforce--codet5p-220m-fixed/pytorch_model.bin
+
+# --- Salesforce--codet5-simple (60M params) ---
+# File: pytorch_model.bin | Size: 231 MB (242,014,553 bytes)
+968fb0f45e1efc8cf3dd50012d1f82ad82098107cbadde2c0fdd8e61bac02908  Salesforce--codet5-simple/pytorch_model.bin
+
+# --- all-MiniLM-L6-v2 (sentence-transformers) ---
+# File: model.safetensors | Size: 87 MB (91,248,547 bytes)
+53aa51172d142c89d9012cce15ae4d6cc0ca6895895114379cacb4fab128d9db  all-MiniLM-L6-v2/model.safetensors
+
+# --- Salesforce--codet5-base (WARNING: 0 bytes — empty/failed download) ---
+# File: pytorch_model.bin | Size: 0 bytes
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  Salesforce--codet5-base/pytorch_model.bin
+
+# --- HuggingFace cache symlinks (snapshots -> blobs, same content as above) ---
+# codet5-small snapshot -> blob 968fb0f4... (231 MB)
+968fb0f45e1efc8cf3dd50012d1f82ad82098107cbadde2c0fdd8e61bac02908  models--Salesforce--codet5-small/snapshots/b1ee9570c289f21b5922b9c768a1ce12957bf968/pytorch_model.bin
+# codet5p-220m snapshot -> blob 27d09f53... (426 MB)
+27d09f5323c322333d0d846d701e865f9663ee58b5aaf201092f0ca518d067f0  models--Salesforce--codet5p-220m/snapshots/2b92f36e2782341a50551759fdba0dd15e821f99/pytorch_model.bin
+
+# --- .no_exist markers (0-byte placeholders — files not available on HuggingFace) ---
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  models--Salesforce--codet5-small/.no_exist/b1ee9570c289f21b5922b9c768a1ce12957bf968/model.safetensors
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  models--Salesforce--codet5p-220m/.no_exist/2b92f36e2782341a50551759fdba0dd15e821f99/model.safetensors
+
+
+# === CONFIG / TOKENIZER JSON FILES ===
+
+# --- stmnk--codet5-small-code-summarization-python ---
+b373b1ab407030b5ff9377f2dbcd1e86bda77144f44ddff22a4792268aaff496  stmnk--codet5-small-code-summarization-python/config.json
+4dd96829453e814d546d8371eadcf9a1ce9b780ed14ed277f73d0eb4b0346a20  stmnk--codet5-small-code-summarization-python/tokenizer_config.json
+
+# --- Salesforce--codet5p-220m-fixed ---
+223473301c42995448a6ac7d12dc5f0f559ca995def89e03d761983e103118e2  Salesforce--codet5p-220m-fixed/config.json
+994f46754c5bf4014f1aa92d34b1374319c3a6b3f702105cd5b742beaecd18ce  Salesforce--codet5p-220m-fixed/tokenizer_config.json
+
+# --- Salesforce--codet5-simple ---
+c067a6377fc235b103a1577fcb8a114e2885b700198bad22e34f84659d0025ca  Salesforce--codet5-simple/config.json
+994f46754c5bf4014f1aa92d34b1374319c3a6b3f702105cd5b742beaecd18ce  Salesforce--codet5-simple/tokenizer_config.json
+
+# --- Salesforce--codet5-base ---
+747cddfb84f44944822684ab4c1815f4043345e79f4be70e1bcdbb60b5e5dbd1  Salesforce--codet5-base/config.json
+ccc2672ac229eef1a36010a147b8d3e7881d39a30b9bca7ddaa73a30fccfd517  Salesforce--codet5-base/tokenizer_config.json
+
+# --- all-MiniLM-L6-v2 ---
+953f9c0d463486b10a6871cc2fd59f223b2c70184f49815e7efbcab5d8908b41  all-MiniLM-L6-v2/config.json
+acb92769e8195aabd29b7b2137a9e6d6e25c476a4f15aa4355c233426c61576b  all-MiniLM-L6-v2/tokenizer_config.json
+29e9b24458f853d259d8ce89697b212a66b8c5dfcabd520004f41545e4dbb08e  all-MiniLM-L6-v2/1_Pooling/config.json
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  all-MiniLM-L6-v2/2_Normalize/config.json
+
+
+# === VERIFICATION STATUS ===
+# HuggingFace remote verification: PENDING (network access limited)
+# To verify manually:
+#   stmnk model:  https://huggingface.co/stmnk/codet5-small-code-summarization-python
+#   codet5p-220m: https://huggingface.co/Salesforce/codet5p-220m
+#   codet5-base:  https://huggingface.co/Salesforce/codet5-base
+#
+# Run: cd ~/.hermes/models && sha256sum -c model-hashes.sha256
+#
+# ISSUES DETECTED:
+# Salesforce--codet5-base/pytorch_model.bin is 0 bytes (empty — failed download)
+# .no_exist/ model.safetensors files are 0 bytes (expected — HF markers for unavailable formats)

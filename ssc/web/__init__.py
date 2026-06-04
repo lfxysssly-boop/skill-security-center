@@ -1,0 +1,1 @@
+"""SSC Web module."""

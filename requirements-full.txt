@@ -1,0 +1,36 @@
+# SSC 完整防御能力依赖包（可选）
+# 安装命令: pip install -r requirements-full.txt
+#
+# 不安装这些包，SSC 核心功能（42 条正则 + 反混淆 + 供应链检测）仍可正常运行，
+# 但以下增强层将被跳过：AST 深度分析、YARA 规则匹配、二进制文件检测、WASM 沙箱动态分析
+#
+# ┌─────────────────────────────────────────────────────────────────┐
+# │ Windows 用户注意：                                              │
+# │ - yara-python 和 tree-sitter-languages 在 Python 3.14 上暂无   │
+# │   预编译 wheel，从源码编译需要 C 编译器（Visual Studio）        │
+# │ - 建议使用 Python 3.12 以获得全部可选依赖的预编译支持           │
+# │ - Python 3.12 安装包: https://www.python.org/downloads/release/python-31210/ │
+# │ - python-magic 在 Windows 上需改用 python-magic-bin             │
+# └─────────────────────────────────────────────────────────────────┘
+
+# ─── 第二层：AST 多语言深度分析 ─────────────────────────────
+bandit>=1.7.0                # Python AST 120+ 安全检查
+tree_sitter>=0.21.0          # 多语言 AST 解析
+tree_sitter_languages>=1.10.0  # Tree-sitter 语言包
+
+# ─── 第三层：YARA 规则 + 二进制检测 ──────────────────────────
+yara-python>=4.5.0           # YARA 恶意模式匹配（37 条规则）
+python-magic>=0.4.27         # 文件类型检测（二进制分析依赖）
+# ⚠️ python-magic 需要系统库: apt-get install -y libmagic1
+# ⚠️ Windows 用户请改用: pip install python-magic-bin
+
+# ─── 第四层：CodeQL + Semgrep（需额外安装 CLI 工具）──────────
+# CodeQL: https://github.com/github/codeql-cli-binaries/releases
+# Semgrep: pip install semgrep
+
+# ─── 动态沙箱 ───────────────────────────────────────────────
+wasmtime>=14.0.0             # WASM 轻量沙箱运行时
+
+# ─── ML 增强（可选，体积较大）───────────────────────────────
+# torch>=2.0.0               # CodeT5 代码语义分析（需额外 ~500MB）
+# transformers>=4.30.0       # HuggingFace 模型加载

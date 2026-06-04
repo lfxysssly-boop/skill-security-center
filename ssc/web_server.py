@@ -1,0 +1,425 @@
+"""SSC Web Dashboard - Pure standard library HTTP server.
+
+Endpoints:
+  GET  /health        - Health check (no auth required)
+  GET  /api/status    - System status
+  GET  /api/skills    - Skill list
+  GET  /api/scan/<n>  - Trigger scan
+  GET  /api/route     - Route query
+  GET  /api/quality   - Quality report
+  GET  /api/history   - Scan history
+  GET  /api/metrics   - Prometheus format metrics
+  GET  /api/jobs/active - Active job list
+  GET  /              - Dashboard HTML
+  GET  /favicon.ico   - Empty response
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from typing import Any
+from urllib.parse import urlparse, parse_qs
+
+from ssc.config import get_config
+from ssc.loader import init_db, load_index, get_scan_history, add_feedback
+from ssc.models import ScanJob, ScanResult, ScanStatus
+from ssc.scanner import EmbeddedProvider, CachedScanner
+from ssc.router import route
+from ssc.quality import evaluate_all, grade_distribution
+from ssc.job_manager import JobManager
+from ssc.web_auth import get_or_create_token, require_auth
+from ssc.utils import get_logger, safe_div
+
+logger = get_logger("web")
+
+# Global state
+_db_conn = None
+_job_manager = None
+_token = None
+_skills_cache: list = []
+_skills_cache_time = 0.0
+
+
+class SSCRequestHandler(BaseHTTPRequestHandler):
+    """SSC HTTP request handler."""
+
+    def log_message(self, format: str, *args: Any) -> None:
+        logger.debug(f"{self.client_address[0]} {format % args}")
+
+    def _send_json(self, data: Any, status: int = 200) -> None:
+        body = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_html(self, html: str, status: int = 200) -> None:
+        body = html.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_error_json(self, status: int, message: str) -> None:
+        self._send_json({"error": message}, status)
+
+    def _check_auth(self) -> bool:
+        global _db_conn
+        if _db_conn is None:
+            self._send_error_json(503, "Service not ready: database not initialized")
+            return False
+        ok, err = require_auth(
+            _db_conn,
+            self.path,
+            dict(self.headers),
+        )
+        if not ok:
+            self._send_error_json(401, err)
+        return ok
+
+    def _get_query_params(self) -> dict[str, str]:
+        parsed = urlparse(self.path)
+        params = parse_qs(parsed.query)
+        return {k: v[0] for k, v in params.items()}
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/")
+
+        if path in ("", "/favicon.ico"):
+            self._handle_favicon()
+            return
+        if path == "/":
+            self._handle_dashboard()
+            return
+        if path == "/health":
+            self._handle_health()
+            return
+
+        if not self._check_auth():
+            return
+
+        if path == "/api/status":
+            self._handle_status()
+        elif path == "/api/skills":
+            self._handle_skills()
+        elif path.startswith("/api/scan/"):
+            self._handle_scan(path[len("/api/scan/"):])
+        elif path == "/api/route":
+            self._handle_route()
+        elif path == "/api/quality":
+            self._handle_quality()
+        elif path == "/api/history":
+            self._handle_history()
+        elif path == "/api/alerts":
+            self._handle_alerts()
+        elif path.startswith("/api/alerts/stream"):
+            self._handle_alerts_stream()
+        elif path == "/api/metrics":
+            self._handle_metrics()
+        elif path == "/api/jobs/active":
+            self._handle_active_jobs()
+        elif path.startswith("/api/job/"):
+            self._handle_job_status(path[len("/api/job/"):])
+        elif path.startswith("/api/feedback"):
+            self._handle_feedback()
+        elif path == "/api/whitelist":
+            self._handle_whitelist()
+        else:
+            self._send_error_json(404, "Not found")
+
+    def _handle_favicon(self) -> None:
+        self.send_response(204)
+        self.end_headers()
+
+    def _handle_health(self) -> None:
+        self._send_json({"status": "ok", "version": "1.0.0"})
+
+    def _handle_dashboard(self) -> None:
+        global _token
+        token = _token or ""
+        html = _DASHBOARD_HTML.replace("{{TOKEN}}", token)
+        self._send_html(html)
+
+    def _handle_status(self) -> None:
+        global _skills_cache, _skills_cache_time, _db_conn
+        cfg = get_config()
+        skills = _skills_cache
+        provider = EmbeddedProvider()
+        self._send_json({
+            "version": "1.0.0",
+            "skills_count": len(skills),
+            "skills_dir": str(cfg.skills_dir),
+            "data_dir": str(cfg.data_dir),
+            "security_gate": provider.is_available(),
+            "skills_cache_age": int(time.time() - _skills_cache_time) if _skills_cache_time else -1,
+        })
+
+    def _handle_skills(self) -> None:
+        global _skills_cache
+        self._send_json({"skills": [{"name": s.name, "category": s.category, "description": s.description[:100]} for s in _skills_cache]})
+
+    def _handle_scan(self, skill_name: str) -> None:
+        global _db_conn, _skills_cache, _job_manager
+        if not _job_manager:
+            self._send_error_json(503, "JobManager not initialized")
+            return
+        skill = next((s for s in _skills_cache if s.name == skill_name), None)
+        if not skill:
+            self._send_error_json(404, f"Skill not found: {skill_name}")
+            return
+        job = ScanJob(skill_name=skill.name, skill_path=skill.path, priority=1)
+        job_id = _job_manager.submit(job)
+        self._send_json({"job_id": job_id, "skill_name": skill_name, "status": "submitted"})
+
+    def _handle_route(self) -> None:
+        global _skills_cache
+        params = self._get_query_params()
+        query = params.get("q", "")
+        if not query:
+            self._send_error_json(400, "Missing query parameter: q")
+            return
+        results = route(query, _skills_cache)
+        self._send_json({"query": query, "results": [{"name": r.name, "score": r.score, "reasons": r.reasons} for r in results]})
+
+    def _handle_quality(self) -> None:
+        global _skills_cache
+        cfg = get_config()
+        evaluated = evaluate_all(cfg.skills_dir, _skills_cache)
+        dist = grade_distribution(evaluated)
+        self._send_json({"distribution": dist, "skills": evaluated[:50]})
+
+    def _handle_history(self) -> None:
+        global _db_conn
+        if not _db_conn:
+            self._send_error_json(503, "DB not ready")
+            return
+        history = get_scan_history(_db_conn, limit=50)
+        self._send_json({"history": history})
+
+    def _handle_alerts(self) -> None:
+        from ssc.alerts import get_alert_store
+        store = get_alert_store()
+        params = self._get_query_params()
+        limit = int(params.get("limit", 50))
+        if params.get("action") == "ack_all":
+            store.acknowledge_all()
+            self._send_json({"ok": True})
+            return
+        alerts = store.recent(limit=limit)
+        stats = store.stats()
+        self._send_json({"alerts": [a.to_dict() for a in alerts], "stats": stats})
+
+    def _handle_alerts_stream(self) -> None:
+        from ssc.alerts import get_alert_store
+        store = get_alert_store()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+        q, evt = store.subscribe()
+        try:
+            init_data = json.dumps({"type": "init", "unack": store.unacknowledged_count()})
+            self.wfile.write(f"data: {init_data}\n\n".encode())
+            self.wfile.flush()
+            while True:
+                evt.wait(timeout=15)
+                evt.clear()
+                while q:
+                    alert = q.popleft()
+                    data = json.dumps({"type": "alert", "alert": alert.to_dict()})
+                    self.wfile.write(f"data: {data}\n\n".encode())
+                    self.wfile.flush()
+                heartbeat = json.dumps({"type": "heartbeat"})
+                self.wfile.write(f"data: {heartbeat}\n\n".encode())
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            store.unsubscribe(q)
+
+    def _handle_metrics(self) -> None:
+        global _db_conn, _skills_cache
+        cfg = get_config()
+        lines = [
+            f'ssc_skills_total{{}} {len(_skills_cache)}',
+            f'ssc_web_port{{}} {cfg.web_port}',
+        ]
+        body = "\n".join(lines).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _handle_active_jobs(self) -> None:
+        global _job_manager
+        if not _job_manager:
+            self._send_json({"jobs": []})
+            return
+        results = _job_manager.get_all_results()
+        active = [r for r in results if r.state.value in ("queued", "running")]
+        self._send_json({"jobs": [{"job_id": r.job_id, "skill_name": r.skill_name, "state": r.state.value} for r in active]})
+
+    def _handle_job_status(self, job_id: str) -> None:
+        global _job_manager
+        if not _job_manager:
+            self._send_error_json(503, "JobManager not ready")
+            return
+        result = _job_manager.get_result(job_id)
+        if not result:
+            self._send_error_json(404, f"Job not found: {job_id}")
+            return
+        data = {"job_id": result.job_id, "skill_name": result.skill_name, "state": result.state.value, "error": result.error, "duration": result.duration}
+        if result.result:
+            data["scan"] = {"status": result.result.status.value, "critical": result.result.critical, "high": result.result.high, "medium": result.result.medium, "low": result.result.low}
+        self._send_json(data)
+
+    def _handle_feedback(self) -> None:
+        global _db_conn
+        if not _db_conn:
+            self._send_error_json(503, "DB not ready")
+            return
+        params = self._get_query_params()
+        name = params.get("name", "")
+        verdict = params.get("verdict", "")
+        query_text = params.get("query", "")
+        if not name or verdict not in ("relevant", "irrelevant"):
+            self._send_error_json(400, "Missing name or invalid verdict")
+            return
+        add_feedback(_db_conn, name, verdict, query_text, source="web")
+        self._send_json({"ok": True})
+
+    def _handle_whitelist(self) -> None:
+        self._send_json({"message": "Use CLI: ssc whitelist add/remove/list <name>"})
+
+    def do_POST(self) -> None:
+        self.do_GET()
+
+
+_DASHBOARD_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SSC Dashboard</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:system-ui,-apple-system,sans-serif;background:#0d1117;color:#c9d1d9;min-height:100vh}
+.container{max-width:1200px;margin:0 auto;padding:20px}
+header{display:flex;justify-content:space-between;align-items:center;padding:16px 0;border-bottom:1px solid #21262d}
+h1{font-size:1.5em;color:#58a6ff}
+.card{background:#161b22;border:1px solid #21262d;border-radius:8px;padding:20px;margin:12px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px}
+.stat-value{font-size:2em;font-weight:700;color:#58a6ff}
+.stat-label{font-size:0.85em;color:#8b949e;margin-top:4px}
+button{background:#238636;color:#fff;border:none;padding:8px 16px;border-radius:6px;cursor:pointer;font-size:14px}
+button:hover{background:#2ea043}
+input{background:#0d1117;border:1px solid #30363d;color:#c9d1d9;padding:8px 12px;border-radius:6px;font-size:14px;width:300px}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:8px 12px;border-bottom:1px solid #21262d}
+th{color:#8b949e;font-weight:600;font-size:0.85em;text-transform:uppercase}
+.pass{color:#3fb950} .fail{color:#f85149} .warn{color:#d29922}
+.badge{display:inline-block;padding:2px 8px;border-radius:12px;font-size:12px;font-weight:600}
+.badge-pass{background:#0d3320;color:#3fb950} .badge-fail{background:#3d1418;color:#f85149}
+#status-bar{padding:8px 16px;background:#161b22;border-radius:6px;font-size:13px;color:#8b949e;margin-bottom:16px}
+</style>
+</head>
+<body>
+<div class="container">
+<header>
+<h1>SSC Dashboard</h1>
+<div id="status-bar">Loading...</div>
+</header>
+<div class="grid" id="stats"></div>
+<div class="card">
+<h3 style="margin-bottom:12px">Scan History</h3>
+<table><thead><tr><th>Skill</th><th>Status</th><th>Critical</th><th>High</th><th>Medium</th><th>Low</th><th>Time</th></tr></thead>
+<tbody id="history"></tbody></table>
+</div>
+<div class="card">
+<h3 style="margin-bottom:12px">Quality Distribution</h3>
+<div id="quality" style="display:flex;gap:20px;font-size:1.2em"></div>
+</div>
+</div>
+<script>
+const TOKEN = "{{TOKEN}}";
+const API = (path) => path + (path.includes("?") ? "&" : "?") + "token=" + TOKEN;
+async function loadStatus() {
+try {
+const r = await fetch(API("/api/status"));
+const d = await r.json();
+document.getElementById("status-bar").textContent = "Skills: " + d.skills_count + " | Gate: " + (d.security_gate ? "OK" : "N/A") + " | v" + d.version;
+document.getElementById("stats").innerHTML =
+'<div class="card"><div class="stat-value">' + d.skills_count + '</div><div class="stat-label">Skills</div></div>' +
+'<div class="card"><div class="stat-value">' + (d.security_gate ? "Active" : "N/A") + '</div><div class="stat-label">Security Gate</div></div>';
+} catch(e) { document.getElementById("status-bar").textContent = "Error loading status"; }
+}
+async function loadHistory() {
+try {
+const r = await fetch(API("/api/history"));
+const d = await r.json();
+const tbody = document.getElementById("history");
+tbody.innerHTML = (d.history || []).slice(0, 20).map(h =>
+'<tr><td>' + h.skill_name + '</td><td><span class="badge badge-' + (h.status === "passed" ? "pass" : "fail") + '">' + h.status + '</span></td>' +
+'<td>' + (h.critical||0) + '</td><td>' + (h.high||0) + '</td><td>' + (h.medium||0) + '</td><td>' + (h.low||0) + '</td>' +
+'<td>' + new Date(h.scanned_at * 1000).toLocaleString() + '</td></tr>'
+).join("");
+} catch(e) {}
+}
+async function loadQuality() {
+try {
+const r = await fetch(API("/api/quality"));
+const d = await r.json();
+const el = document.getElementById("quality");
+el.innerHTML = Object.entries(d.distribution || {}).map(([g, n]) =>
+'<div><span style="font-size:2em;font-weight:700;color:' + ({A:"#3fb950",B:"#58a6ff",C:"#d29922",D:"#f85149"}[g]||"#8b949e") + '">' + g + '</span>: ' + n + '</div>'
+).join("");
+} catch(e) {}
+}
+loadStatus(); loadHistory(); loadQuality();
+setInterval(loadStatus, 30000);
+</script>
+</body>
+</html>"""
+
+
+def create_server() -> HTTPServer:
+    cfg = get_config()
+    return HTTPServer((cfg.web_host, cfg.web_port), SSCRequestHandler)
+
+
+def start_web_server() -> None:
+    global _db_conn, _job_manager, _token, _skills_cache, _skills_cache_time
+
+    cfg = get_config()
+    _db_conn = init_db()
+    _token = get_or_create_token(_db_conn)
+    _job_manager = JobManager()
+    _skills_cache = load_index()
+    _skills_cache_time = time.time()
+
+    server = create_server()
+
+    logger.info(f"SSC Web server started: http://{cfg.web_host}:{cfg.web_port}")
+    logger.info(f"Token: {_token[:8]}...")
+
+    print(f"\nSSC Web Dashboard started")
+    print(f"   URL: http://{cfg.web_host}:{cfg.web_port}/?token=***")
+    print(f"   Token: {_token[:8]}...")
+    print(f"   Press Ctrl+C to stop\n")
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        logger.info("Web server stopped")
+        server.server_close()
+        if _job_manager:
+            _job_manager.stop()

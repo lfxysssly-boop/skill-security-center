@@ -1,0 +1,66 @@
+# === Python ===
+__pycache__/
+*.py[cod]
+*.class
+*.so
+.Python
+.venv/
+venv/
+env/
+*.egg-info/
+*.egg
+
+# === IDE ===
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# === SSC Data (user private) ===
+data/
+!data/.gitkeep
+
+# === Tests ===
+.pytest_cache/
+htmlcov/
+.coverage
+
+# === Docker ===
+.docker/
+
+# === System ===
+.DS_Store
+Thumbs.db
+
+# === Logs ===
+*.log
+*.log.*
+
+# === Secrets ===
+*.key
+*.pem
+*.p12
+*.env
+.env.*
+
+# === PowerShell profiles (may contain API keys) ===
+*.ps1
+Microsoft.PowerShell_profile.ps1
+$PROFILE
+
+# === Shell history (may contain secrets) ===
+.bash_history
+.zsh_history
+.pythonhistory
+fish_history
+
+# === Temp files ===
+*.tmp
+*.bak
+*.bak.*
+
+# === Build artifacts ===
+build/
+dist/
+*.whl
+*.tar.gz

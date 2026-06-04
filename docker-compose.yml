@@ -1,0 +1,18 @@
+services:
+  ssc:
+    build: .
+    ports:
+      - "18861:18861"
+    volumes:
+      - ssc-data:/app/data
+      # 挂载你的 skills 目录（修改为你的实际路径）
+      # 如果不需要挂载外部目录，注释掉下面这行
+      # - /path/to/your/skills:/app/skills:ro
+    environment:
+      - SSC_WEB_HOST=0.0.0.0
+      - SSC_WEB_PORT=18861
+      # 如果挂载了外部 skills 目录，设置路径
+      # - SSC_SKILLS_DIR=/app/skills
+    restart: unless-stopped
+volumes:
+  ssc-data:

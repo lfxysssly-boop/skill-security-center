@@ -1,0 +1,31 @@
+# Docker 全量增强模式验证
+FROM python:3.12-slim
+
+WORKDIR /app
+
+# 安装系统依赖（libmagic for python-magic）
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libmagic1 \
+    && rm -rf /var/lib/apt/lists/*
+
+# 复制项目
+COPY ssc/ ./ssc/
+COPY data/ ./data/
+COPY pyproject.toml .
+COPY requirements-full.txt .
+
+# 降级 pip/setuptools 到兼容版本
+RUN pip install --no-cache-dir "pip<24" "setuptools<75" wheel
+
+# 安装核心依赖
+RUN pip install --no-cache-dir .
+
+# 安装全量增强依赖
+RUN pip install --no-cache-dir -r requirements-full.txt
+
+# 清理
+RUN find . -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true && \
+    find . -type f -name "*.pyc" -delete 2>/dev/null || true
+
+# 运行 doctor 验证
+CMD ["python", "-m", "ssc", "doctor"]

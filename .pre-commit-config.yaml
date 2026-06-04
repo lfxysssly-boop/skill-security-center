@@ -1,0 +1,15 @@
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.4.0
+    hooks:
+      - id: ruff
+        args: [--fix]
+      - id: ruff-format
+  - repo: local
+    hooks:
+      - id: check-sensitive-info
+        name: Check for sensitive info
+        entry: bash scripts/pre-commit-check.sh
+        language: script
+        files: \.py$
+        pass_filenames: false
