@@ -208,7 +208,9 @@ def parse_last_json(stdout: str) -> dict[str, Any]:
 # ───────────────────── 哈希 ─────────────────────
 
 # 与 Security Gate 对齐的可扫描文件扩展名和跳过目录
-# Import from shared_config to ensure hash consistency with Security Gate
+# Import from shared_config to ensure hash consistency with Security Gate.
+# Fallback values MUST stay in sync with ssc/gate/shared_config.py manually
+# (used when ssc.gate is not importable, e.g. standalone CLI or broken install).
 try:
     from ssc.gate.shared_config import SCANNABLE_EXTS, SKIP_DIRS
 except ImportError:

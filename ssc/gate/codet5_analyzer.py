@@ -53,11 +53,12 @@ def enrich_functions(functions, code_map):
         name = func.get("name", "")
         code = code_map.get(name, "")
         if code and len(code) > 20:
-            # Use model to generate embedding-based description
             try:
+                # Encode code into semantic vector for similarity search
                 embedding = _model.encode([code[:512]])
-                # Find nearest function name from code context
-                func["semantic_description"] = f"Code analysis: {name} ({len(code)} chars)"
+                dim = len(embedding[0])
+                func["semantic_embedding"] = embedding[0].tolist()
+                func["semantic_description"] = f"Semantic vector ({dim}d) for '{name}' ({len(code)} chars, no docstring)"
                 stats["enriched"] += 1
             except Exception:
                 stats["skipped"] += 1

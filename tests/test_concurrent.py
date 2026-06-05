@@ -292,7 +292,7 @@ class TestJobManagerConcurrentSubmit:
                 barrier.wait(timeout=10)
                 job = ScanJob(
                     skill_name=f"test_skill_{tid}",
-                    skill_path=f"/tmp/skill_{tid}",
+                    skill_path=os.path.join(_tmp_base, f"skill_{tid}"),
                     priority=0,
                 )
                 job_id = manager.submit(job)
