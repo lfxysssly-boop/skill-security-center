@@ -83,7 +83,7 @@ class AlertStore:
             pass
 
     def emit(self, level, message, category=None, skill='', details=''):
-        now = datetime.now(timezone(timedelta(hours=8)))
+        now = datetime.now(timezone.utc)
         alert = Alert(id=uuid.uuid4().hex[:12], timestamp=now.isoformat(), level=level, category=_auto_categorize(message, category), message=message, skill=skill, details=details, acknowledged=False)
         with self._lock:
             self._recent.append(alert)

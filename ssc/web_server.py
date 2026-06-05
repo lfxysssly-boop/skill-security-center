@@ -54,7 +54,7 @@ class SSCRequestHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Origin", "http://127.0.0.1:18861")
         self.end_headers()
         self.wfile.write(body)
 
@@ -110,7 +110,7 @@ class SSCRequestHandler(BaseHTTPRequestHandler):
         elif path == "/api/skills":
             self._handle_skills()
         elif path.startswith("/api/scan/"):
-            self._handle_scan(path[len("/api/scan/"):])
+            self._send_error_json(405, "Use POST for scan requests")
         elif path == "/api/route":
             self._handle_route()
         elif path == "/api/quality":
@@ -301,7 +301,18 @@ class SSCRequestHandler(BaseHTTPRequestHandler):
         self._send_json({"message": "Use CLI: ssc whitelist add/remove/list <name>"})
 
     def do_POST(self) -> None:
-        self.do_GET()
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/")
+
+        if not self._check_auth():
+            return
+
+        if path.startswith("/api/scan/"):
+            self._handle_scan(path[len("/api/scan/"):])
+        elif path == "/api/feedback":
+            self._handle_feedback()
+        else:
+            self._send_error_json(405, "Method not allowed for this endpoint")
 
 
 _DASHBOARD_HTML = """<!DOCTYPE html>

@@ -15,6 +15,10 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+_gate_dir = str(Path(__file__).parent)
+if _gate_dir not in sys.path:
+    sys.path.insert(0, _gate_dir)
+
 # ─── Python AST 提取 ──────────────────────────────────────────────
 
 def parse_docstring(docstring: str) -> dict:
@@ -521,7 +525,7 @@ def extract_dependencies(skill_dir: Path) -> list:
 FUNCTION_SECTION_KEYWORDS = [
     "what this skill does", "what it does",
     "workflow", "operating principles", "capabilities",
-    "how it works", "how it works", "overview",
+    "how it works", "overview",
     "功能", "能力", "工作流程", "工作原理",
     "features", "功能特性",
 ]
@@ -625,8 +629,6 @@ def extract_skill_md_capabilities(skill_dir: Path) -> dict:
 
 def _process_function_section(result: dict, title: str, lines: list):
     """处理一个功能段落，提取步骤/原则/条目，并分类到四个字段"""
-    import sys as _sys
-    _sys.path.insert(0, str(Path(__file__).parent))
     from shared_config import FUNCTION_ACTION_WORDS, BEHAVIOR_CONSTRAINT_WORDS
 
     text = "\n".join(lines)

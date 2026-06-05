@@ -56,6 +56,7 @@ class AuditHook:
         self._events: list[dict[str, Any]] = []
         self._lock = threading.Lock()
         self._active = False
+        self._hook_registered = False
 
     def _hook(self, event: str, args: tuple) -> None:
         """audit hook 回调."""
@@ -70,10 +71,12 @@ class AuditHook:
                 })
 
     def start(self) -> None:
-        """启动 audit hook."""
+        """启动 audit hook（幂等，多次调用不会累积）."""
         self._events.clear()
         self._active = True
-        sys.addaudithook(self._hook)
+        if not self._hook_registered:
+            sys.addaudithook(self._hook)
+            self._hook_registered = True
         logger.debug("audit hook 已启动")
 
     def stop(self) -> list[dict[str, Any]]:
@@ -145,8 +148,10 @@ class IsolatedScanner:
         dir_size = self._calculate_dir_size(skill_path)
         if dir_size > self._max_copy_size:
             logger.warning(f"Skill 目录过大 ({dir_size / 1024 / 1024:.1f}MB)，跳过隔离")
-            yield skill_path
-            return
+            raise ValueError(
+                f"Skill directory too large for isolation ({dir_size / 1024 / 1024:.1f}MB > {self._max_copy_size / 1024 / 1024:.0f}MB). "
+                f"Increase max_copy_size_mb or scan without isolation."
+            )
 
         # 创建临时副本
         tmp_dir = tempfile.mkdtemp(prefix="ssc_isolate_")

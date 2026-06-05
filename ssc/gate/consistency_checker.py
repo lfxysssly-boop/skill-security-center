@@ -236,7 +236,6 @@ def _detect_external_dep(claim: str) -> str:
 def check_consistency(skill_dir: Path, function_analysis: Optional[dict] = None) -> dict:
     """检查 SKILL.md 声称 vs 代码实际实现的一致性"""
     if function_analysis is None:
-        sys.path.insert(0, str(Path(__file__).parent))
         from function_extractor import extract_skill_functions
         function_analysis = extract_skill_functions(skill_dir)
 

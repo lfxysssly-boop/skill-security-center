@@ -113,13 +113,21 @@ import logging.handlers  # noqa: E402
 
 _file_locks: dict[str, threading.Lock] = {}
 _file_locks_lock = threading.Lock()
+_MAX_FILE_LOCKS = 512
 
 
 def _get_file_lock(path: str) -> threading.Lock:
-    """获取文件级别的锁（每路径一把锁）."""
+    """获取文件级别的锁（每路径一把锁），超出上限时淘汰旧条目."""
     with _file_locks_lock:
-        if path not in _file_locks:
-            _file_locks[path] = threading.Lock()
+        lock = _file_locks.get(path)
+        if lock is not None:
+            return lock
+        if len(_file_locks) >= _MAX_FILE_LOCKS:
+            # Evict half the entries (arbitrary order, but bounded growth)
+            keys = list(_file_locks)
+            for k in keys[:len(keys) // 2]:
+                del _file_locks[k]
+        _file_locks[path] = threading.Lock()
         return _file_locks[path]
 
 
@@ -199,16 +207,15 @@ def parse_last_json(stdout: str) -> dict[str, Any]:
 
 # ───────────────────── 哈希 ─────────────────────
 
-SKIP_DIRS = frozenset({
-    ".git", "node_modules", "__pycache__",
-    ".venv", "venv", "dist", "build", "registry",
-})
-
-# 与 Security Gate 对齐的可扫描文件扩展名
+# 与 Security Gate 对齐的可扫描文件扩展名和跳过目录
 # Import from shared_config to ensure hash consistency with Security Gate
 try:
-    from ssc.gate.shared_config import SCANNABLE_EXTS
+    from ssc.gate.shared_config import SCANNABLE_EXTS, SKIP_DIRS
 except ImportError:
+    SKIP_DIRS = frozenset({
+        ".git", "node_modules", "__pycache__",
+        ".venv", "venv", "dist", "build", "registry",
+    })
     SCANNABLE_EXTS = frozenset({
         ".py", ".sh", ".md", ".json", ".yaml", ".yml",
         ".txt", ".cfg", ".ini", ".toml", ".conf",

@@ -84,8 +84,14 @@ def check_typosquatting(dependencies):
             for correct in TYPOSQUAT_PAIRS:
                 dist = _levenshtein_distance(name.lower(), correct)
                 if 0 < dist <= 2 and name.lower() != correct:
-                    # Already caught by direct pair check above
-                    pass
+                    findings.append({
+                        "type": "typosquat_edit_distance",
+                        "name": name,
+                        "severity": "medium",
+                        "message": f"Possible typosquat of '{correct}' (edit distance {dist}): {name}",
+                        "likely_correct": correct,
+                        "distance": dist,
+                    })
 
     return findings
 

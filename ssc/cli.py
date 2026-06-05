@@ -230,14 +230,6 @@ def cmd_route(args: argparse.Namespace) -> int:
             print(f"     信号: {', '.join(r.reasons)}")
             if r.boost_reason:
                 print(f"     📈 {r.boost_reason}")
-    if False:  # removed duplicate
-        import json as _json
-        route_results = []
-        for r in results:
-            route_results.append({"name": r.name, "score": r.score,
-                                  "freedom": r.freedom, "description": r.description,
-                                  "reasons": r.reasons, "boost_reason": r.boost_reason})
-        print(_json.dumps({"results": route_results}, ensure_ascii=False))
     return 0
 
 
@@ -296,7 +288,6 @@ def cmd_verify(args: argparse.Namespace) -> int:
     cfg = get_config()
     skills = load_index()
 
-    from ssc.loader import find_skill_by_name
     skill = find_skill_by_name(skills, args.name)
     if not skill:
         print(f"❌ Skill 不存在: {args.name}")
@@ -498,7 +489,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             sg_json_ok = isinstance(parsed, dict)
             sg_json_detail = f"keys={list(parsed.keys())}" if sg_json_ok else "非dict"
         except subprocess.TimeoutExpired:
-            sg_json_detail = "timeout(30s)"
+            sg_json_detail = "timeout(60s)"
         except json.JSONDecodeError as exc:
             sg_json_detail = f"JSON解析失败: {exc}"
         except Exception as exc:

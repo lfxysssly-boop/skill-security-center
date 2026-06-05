@@ -147,6 +147,12 @@ class ScanJob:
         if not self.job_id:
             self.job_id = f"{self.skill_name}_{int(self.created_at * 1000)}"
 
+    def __lt__(self, other: "ScanJob") -> bool:
+        """Enable PriorityQueue ordering: lower priority number = higher priority."""
+        if not isinstance(other, ScanJob):
+            return NotImplemented
+        return (self.priority, self.created_at) < (other.priority, other.created_at)
+
 
 @dataclass
 class JobResult:
