@@ -28,7 +28,7 @@
 git clone https://github.com/ssc-project/skill-security-center.git
 cd skill-security-center
 
-# 2. Configure skills directory (optional, defaults to ~/.hermes/skills)
+# 2. Configure skills directory (optional, defaults to ~/.ssc/skills)
 export SSC_SKILLS_DIR=/path/to/your/skills
 
 # 3. Start the Web UI
@@ -204,7 +204,7 @@ SSC supports configuration via environment variables (`SSC_*` prefix):
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `SSC_SKILLS_DIR` | `~/.hermes/skills` | Skills directory path |
+| `SSC_SKILLS_DIR` | `~/.ssc/skills` | Skills directory path |
 | `SSC_DATA_DIR` | `./data` | Data directory path (identity cards, scan records) |
 | `SSC_WEB_HOST` | `127.0.0.1` | Web server listen address |
 | `SSC_WEB_PORT` | `18861` | Web server port |

@@ -58,7 +58,7 @@ wasmtime: NOT INSTALLED ❌
   ✅ Security Gate 可执行         Security Skill Gate — 扫描引擎 v3 (42 条高精度威胁模式)
   ✅ Security Gate --json      keys=['results', 'total_skills', 'total_issues']
   ❌ .index.json               0.0KB
-  ❌ Skills 目录                 C:\Users\庸\.hermes\skills
+  ❌ Skills 目录                 C:\Users\庸\.ssc\skills
   ✅ SQLite WAL
   ✅ 数据目录可写                    C:\Users\庸\ssc-win\data
   ✅ 身份证新鲜度                    无注册身份证

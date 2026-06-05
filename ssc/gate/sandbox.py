@@ -249,12 +249,14 @@ class SandboxExecutor:
         """构建 wrapper 代码：注入 audit hook 后执行用户代码.
 
         wrapper 在子进程中运行，通过 JSON 输出行为报告。
+        用户代码通过 base64 编码传递，避免字符串转义导致的注入风险。
         """
-        # 转义用户代码中的三引号
-        escaped_code = user_code.replace("\\", "\\\\").replace('"""', '\\"\\"\\"')
+        import base64
+        encoded_code = base64.b64encode(user_code.encode("utf-8")).decode("ascii")
 
         return f'''#!/usr/bin/env python3
 """SSC 沙箱 wrapper — 子进程中执行，注入 audit hook."""
+import base64
 import json
 import sys
 import threading
@@ -296,7 +298,7 @@ class _SandboxAuditHook:
 _hook = _SandboxAuditHook()
 _hook.start()
 
-_user_code = """{escaped_code}"""
+_user_code = base64.b64decode(b"{encoded_code}").decode("utf-8")
 
 _stdout_lines = []
 _stderr_lines = []

@@ -28,7 +28,7 @@
 git clone https://github.com/ssc-project/skill-security-center.git
 cd skill-security-center
 
-# 2. 配置 skills 目录（可选，默认扫描 ~/.hermes/skills）
+# 2. 配置 skills 目录（可选，默认扫描 ~/.ssc/skills）
 export SSC_SKILLS_DIR=/path/to/your/skills
 
 # 3. 启动 Web 界面
@@ -208,7 +208,7 @@ SSC 支持通过环境变量配置（`SSC_*` 前缀）：
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `SSC_SKILLS_DIR` | `~/.hermes/skills` | Skills 目录路径 |
+| `SSC_SKILLS_DIR` | `~/.ssc/skills` | Skills 目录路径 |
 | `SSC_DATA_DIR` | `./data` | 数据目录路径（身份证、扫描记录） |
 | `SSC_WEB_HOST` | `127.0.0.1` | Web 服务器监听地址 |
 | `SSC_WEB_PORT` | `18861` | Web 服务器端口 |

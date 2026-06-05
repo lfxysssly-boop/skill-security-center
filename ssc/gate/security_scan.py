@@ -478,13 +478,6 @@ def check_description_consistency(skill_dir):
 
 def main():
     args = sys.argv[1:]
-    if not args:
-        if audit_mode:
-            args = ["."]
-        else:
-            print(__doc__)
-            sys.exit(1)
-
     json_mode = "--json" in args
     if json_mode:
         args.remove("--json")
@@ -517,8 +510,11 @@ def main():
         audit_mode = True
 
     if not args:
-        print(__doc__)
-        sys.exit(1)
+        if audit_mode:
+            args = ["."]
+        else:
+            print(__doc__)
+            sys.exit(1)
 
     target = args[0]
     skill_dir = resolve_skill_path(target)

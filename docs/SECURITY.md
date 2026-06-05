@@ -59,7 +59,7 @@ All paths are configurable via SSC_* environment variables:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| SSC_SKILLS_DIR | ~/.hermes/skills | Skills directory |
+| SSC_SKILLS_DIR | ~/.ssc/skills | Skills directory |
 | SSC_DATA_DIR | ./data | Data directory (identity cards, DB) |
 | SSC_BACKUP_DIR | SSC_DATA_DIR/backups | Backup directory |
 | SSC_WEB_HOST | 127.0.0.1 | Web server host |
