@@ -108,6 +108,7 @@ class ScanResult:
     high: int = 0
     medium: int = 0
     low: int = 0
+    layers_used: list[str] = field(default_factory=list)
     scanned_at: float = field(default_factory=time.time)
     source: str = ""  # "cli_json" | "cli_text"
 

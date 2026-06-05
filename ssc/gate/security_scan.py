@@ -7,6 +7,7 @@ Original had 42 threat patterns. This minimal version supports core scanning.
 
 import os
 import re
+import subprocess
 import sys
 import json
 import hashlib
@@ -93,6 +94,212 @@ CATEGORY_LABEL = {
 }
 
 
+# === Lazy loaders for optional scanner layers ===
+
+_bandit_scanner = None
+_tree_sitter_scanner = None
+_binary_checker = None
+_supply_chain_checker = None
+_code_patterns = None
+_function_extractor = None
+_consistency_checker = None
+_codet5_analyzer = None
+_yara_rules = None
+
+
+def _get_bandit():
+    global _bandit_scanner
+    if _bandit_scanner is False:
+        return None
+    if _bandit_scanner is not None:
+        return _bandit_scanner
+    try:
+        from ssc.gate.bandit_scanner import scan_with_bandit, BANDIT_AVAILABLE
+        if not BANDIT_AVAILABLE:
+            _bandit_scanner = False
+            return None
+        _bandit_scanner = scan_with_bandit
+        return _bandit_scanner
+    except ImportError:
+        try:
+            from bandit_scanner import scan_with_bandit, BANDIT_AVAILABLE
+            if not BANDIT_AVAILABLE:
+                _bandit_scanner = False
+                return None
+            _bandit_scanner = scan_with_bandit
+            return _bandit_scanner
+        except ImportError:
+            _bandit_scanner = False
+            return None
+
+
+def _get_tree_sitter():
+    global _tree_sitter_scanner
+    if _tree_sitter_scanner is False:
+        return None
+    if _tree_sitter_scanner is not None:
+        return _tree_sitter_scanner
+    try:
+        from ssc.gate.tree_sitter_scanner import scan_with_tree_sitter, TREE_SITTER_AVAILABLE
+        if not TREE_SITTER_AVAILABLE:
+            _tree_sitter_scanner = False
+            return None
+        _tree_sitter_scanner = scan_with_tree_sitter
+        return _tree_sitter_scanner
+    except ImportError:
+        try:
+            from tree_sitter_scanner import scan_with_tree_sitter, TREE_SITTER_AVAILABLE
+            if not TREE_SITTER_AVAILABLE:
+                _tree_sitter_scanner = False
+                return None
+            _tree_sitter_scanner = scan_with_tree_sitter
+            return _tree_sitter_scanner
+        except ImportError:
+            _tree_sitter_scanner = False
+            return None
+
+
+def _get_binary_checker():
+    global _binary_checker
+    if _binary_checker is False:
+        return None
+    if _binary_checker is not None:
+        return _binary_checker
+    try:
+        import magic
+        _binary_checker = magic
+        return _binary_checker
+    except ImportError:
+        _binary_checker = False
+        return None
+
+
+def _get_supply_chain_checker():
+    global _supply_chain_checker
+    if _supply_chain_checker is False:
+        return None
+    if _supply_chain_checker is not None:
+        return _supply_chain_checker
+    try:
+        from ssc.gate import supply_chain_checker as sc_mod
+        _supply_chain_checker = sc_mod
+        return _supply_chain_checker
+    except ImportError:
+        _supply_chain_checker = False
+        return None
+
+
+def _get_code_patterns():
+    global _code_patterns
+    if _code_patterns is False:
+        return None
+    if _code_patterns is not None:
+        return _code_patterns
+    try:
+        from ssc.gate import code_patterns as cp_mod
+        _code_patterns = cp_mod
+        return _code_patterns
+    except ImportError:
+        _code_patterns = False
+        return None
+
+
+def _get_function_extractor():
+    global _function_extractor
+    if _function_extractor is False:
+        return None
+    if _function_extractor is not None:
+        return _function_extractor
+    try:
+        from ssc.gate import function_extractor as fe_mod
+        _function_extractor = fe_mod
+        return _function_extractor
+    except ImportError:
+        _function_extractor = False
+        return None
+
+
+def _get_consistency_checker():
+    global _consistency_checker
+    if _consistency_checker is False:
+        return None
+    if _consistency_checker is not None:
+        return _consistency_checker
+    try:
+        from ssc.gate import consistency_checker as cc_mod
+        _consistency_checker = cc_mod
+        return _consistency_checker
+    except ImportError:
+        _consistency_checker = False
+        return None
+
+
+def _get_codet5_analyzer():
+    global _codet5_analyzer
+    if _codet5_analyzer is False:
+        return None
+    if _codet5_analyzer is not None:
+        return _codet5_analyzer
+    try:
+        from ssc.gate import codet5_analyzer as ct_mod
+        _codet5_analyzer = ct_mod
+        return _codet5_analyzer
+    except ImportError:
+        _codet5_analyzer = False
+        return None
+
+
+def get_layer_status():
+    """Return availability status of each scanning layer."""
+    layers = []
+    layers.append({"name": "regex", "available": True, "description": "Threat pattern regex scan (always available)"})
+
+    bandit_fn = _get_bandit()
+    layers.append({"name": "bandit", "available": bandit_fn is not None,
+                    "description": "Bandit AST deep scan"})
+
+    ts_fn = _get_tree_sitter()
+    layers.append({"name": "tree_sitter", "available": ts_fn is not None,
+                    "description": "Multi-language AST scan"})
+
+    binary_mod = _get_binary_checker()
+    layers.append({"name": "binary", "available": binary_mod is not None,
+                    "description": "Binary file detection (python-magic)"})
+
+    sc_mod = _get_supply_chain_checker()
+    layers.append({"name": "supply_chain", "available": sc_mod is not None,
+                    "description": "Supply chain verification"})
+
+    cp_mod = _get_code_patterns()
+    layers.append({"name": "code_patterns", "available": cp_mod is not None,
+                    "description": "Code pattern analysis"})
+
+    fe_mod = _get_function_extractor()
+    layers.append({"name": "function_extractor", "available": fe_mod is not None,
+                    "description": "Function extraction & analysis"})
+
+    cc_mod = _get_consistency_checker()
+    layers.append({"name": "consistency_checker", "available": cc_mod is not None,
+                    "description": "SKILL.md vs code consistency"})
+
+    ct_mod = _get_codet5_analyzer()
+    layers.append({"name": "codet5", "available": ct_mod is not None,
+                    "description": "CodeT5 semantic analysis"})
+
+    return layers
+
+
+def _normalize_severity(sev: str) -> str:
+    """Normalize severity string to lowercase critical/high/medium/low."""
+    s = sev.strip().lower()
+    mapping = {
+        "critical": "critical", "high": "high", "medium": "medium", "low": "low",
+        "undefined": "low", "info": "low", "warning": "medium", "error": "high",
+        "fatal": "critical",
+    }
+    return mapping.get(s, "low")
+
+
 def compute_dir_hash(skill_dir, algo="sha256"):
     """Compute directory hash for integrity verification."""
     h = hashlib.new(algo)
@@ -137,9 +344,10 @@ def scan_file(filepath, skill_dir=None):
 
 
 def scan_skill_dir(skill_dir):
-    """Scan an entire skill directory."""
+    """Scan an entire skill directory (regex + optional deep layers)."""
     all_findings = []
     critical = high = medium = low = 0
+    layers_used = ["regex"]
 
     for filepath in sorted(skill_dir.rglob("*")):
         if filepath.is_dir():
@@ -155,7 +363,7 @@ def scan_skill_dir(skill_dir):
         all_findings.extend(findings)
 
         for f in findings:
-            sev = f.get("severity", "info")
+            sev = _normalize_severity(f.get("severity", "info"))
             if sev == "critical":
                 critical += 1
             elif sev == "high":
@@ -165,6 +373,58 @@ def scan_skill_dir(skill_dir):
             elif sev == "low":
                 low += 1
 
+    # --- Layer: Bandit AST ---
+    bandit_fn = _get_bandit()
+    if bandit_fn is not None:
+        try:
+            bandit_result = bandit_fn(skill_dir)
+            if bandit_result.get("available"):
+                layers_used.append("bandit")
+                for bf in bandit_result.get("findings", []):
+                    bf.setdefault("depth", "ast")
+                    bf.setdefault("layer", "bandit")
+                    bf["rule_id"] = bf.get("rule_id") or bf.get("rule", "")
+                    bf["message"] = bf.get("message") or bf.get("description", "")
+                    sev = _normalize_severity(bf.get("severity", "low"))
+                    bf["severity"] = sev
+                    all_findings.append(bf)
+                    if sev == "critical":
+                        critical += 1
+                    elif sev == "high":
+                        high += 1
+                    elif sev == "medium":
+                        medium += 1
+                    elif sev == "low":
+                        low += 1
+        except Exception:
+            pass
+
+    # --- Layer: Tree-sitter AST ---
+    ts_fn = _get_tree_sitter()
+    if ts_fn is not None:
+        try:
+            ts_result = ts_fn(skill_dir)
+            if ts_result.get("available"):
+                layers_used.append("tree_sitter")
+                for tf in ts_result.get("findings", []):
+                    tf.setdefault("depth", "ast")
+                    tf.setdefault("layer", "tree_sitter")
+                    tf["rule_id"] = tf.get("rule_id") or tf.get("rule", "")
+                    tf["message"] = tf.get("message") or tf.get("description", "")
+                    sev = _normalize_severity(tf.get("severity", "low"))
+                    tf["severity"] = sev
+                    all_findings.append(tf)
+                    if sev == "critical":
+                        critical += 1
+                    elif sev == "high":
+                        high += 1
+                    elif sev == "medium":
+                        medium += 1
+                    elif sev == "low":
+                        low += 1
+        except Exception:
+            pass
+
     return {
         "critical": critical,
         "high": high,
@@ -173,6 +433,7 @@ def scan_skill_dir(skill_dir):
         "total": critical + high + medium + low,
         "findings": all_findings,
         "skill_dir": str(skill_dir),
+        "layers_used": layers_used,
     }
 
 
@@ -199,11 +460,14 @@ def format_report(result, skill_name=""):
     lines.append(f"Medium: {result['medium']}")
     lines.append(f"Low: {result['low']}")
     lines.append(f"Total: {result['total']}")
+    if result.get("layers_used"):
+        lines.append(f"Layers: {', '.join(result['layers_used'])}")
     if result.get("findings"):
         lines.append("")
         lines.append("Findings:")
         for f in result["findings"][:20]:
-            lines.append(f"  [{f['severity']}] {f['file']}: {f['message']}")
+            layer_tag = f" [{f['layer']}]" if f.get('layer') else ""
+            lines.append(f"  [{f['severity']}] {f['file']}: {f.get('message', f.get('description', ''))}{layer_tag}")
     return "\n".join(lines)
 
 
@@ -215,8 +479,11 @@ def check_description_consistency(skill_dir):
 def main():
     args = sys.argv[1:]
     if not args:
-        print(__doc__)
-        sys.exit(1)
+        if audit_mode:
+            args = ["."]
+        else:
+            print(__doc__)
+            sys.exit(1)
 
     json_mode = "--json" in args
     if json_mode:
@@ -228,9 +495,34 @@ def main():
             print(f"  {i+1}. [{p[2]}] {p[1]}: {p[4]}")
         return
 
+    # --layers: print layer availability and exit
+    if "--layers" in args:
+        status = get_layer_status()
+        if json_mode:
+            print(json.dumps(status, ensure_ascii=False))
+        else:
+            print("Scanning layers:")
+            for layer in status:
+                mark = "ENABLED" if layer["available"] else "DISABLED"
+                print(f"  [{mark}] {layer['name']}: {layer['description']}")
+        return
+
+    # --audit and --audit-all: extract flag, resolve name/path
+    audit_mode = False
+    if "--audit" in args:
+        args.remove("--audit")
+        audit_mode = True
+    if "--audit-all" in args:
+        args.remove("--audit-all")
+        audit_mode = True
+
+    if not args:
+        print(__doc__)
+        sys.exit(1)
+
     target = args[0]
     skill_dir = resolve_skill_path(target)
-    if not skill_dir:
+    if not skill_dir or not skill_dir.is_dir():
         print(f"Cannot find skill directory: {target}")
         sys.exit(1)
 

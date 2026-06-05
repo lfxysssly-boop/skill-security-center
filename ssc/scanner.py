@@ -93,9 +93,9 @@ class EmbeddedProvider:
         for f in findings_raw:
             if isinstance(f, dict):
                 findings.append(ScanFinding(
-                    rule_id=f.get("rule_id", f.get("id", "")),
+                    rule_id=f.get("rule_id") or f.get("rule") or f.get("id", ""),
                     severity=f.get("severity", "info"),
-                    message=f.get("message", f.get("description", "")),
+                    message=f.get("message") or f.get("description", ""),
                     file=f.get("file", ""),
                     line=f.get("line", 0),
                 ))
@@ -115,6 +115,7 @@ class EmbeddedProvider:
             high=scan.get("high", 0),
             medium=scan.get("medium", 0),
             low=scan.get("low", 0),
+            layers_used=scan.get("layers_used", []),
             scanned_at=time.time(),
             source=source,
         )
@@ -265,6 +266,7 @@ class CachedScanner:
                     high=cached.get("high", 0),
                     medium=cached.get("medium", 0),
                     low=cached.get("low", 0),
+                    layers_used=cached.get("layers_used", []),
                     scanned_at=cached.get("scanned_at", 0),
                     source="cache",
                 )
@@ -283,6 +285,7 @@ class CachedScanner:
             "high": result.high,
             "medium": result.medium,
             "low": result.low,
+            "layers_used": result.layers_used,
             "scanned_at": result.scanned_at,
             "file_hash": current_hash,
         }

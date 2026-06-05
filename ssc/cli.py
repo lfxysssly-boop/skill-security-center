@@ -45,6 +45,10 @@ def cmd_scan(args: argparse.Namespace) -> int:
     cfg = get_config()
     logger = get_logger("cli.scan")
 
+    # --layers: query gate for layer availability and exit
+    if getattr(args, "layers", False) and not args.skill and not args.all:
+        return _cmd_layers(args)
+
     provider = EmbeddedProvider(timeout=cfg.single_scan_timeout)
 
     if not provider.is_available():
@@ -151,37 +155,41 @@ def _print_scan_result(result: Any) -> None:
     if result.findings:
         for f in result.findings[:5]:
             print(f"   └─ [{f.severity}] {f.message[:80]}")
-    _print_layer_status()
+    _print_layer_status(result.layers_used)
 
 
-def _print_layer_status() -> None:
+def _cmd_layers(args: argparse.Namespace) -> int:
+    """Query gate for scanning layer availability."""
+    import subprocess as _sp
+    from ssc.scanner import EmbeddedProvider
+    cfg = get_config()
+    provider = EmbeddedProvider(timeout=cfg.single_scan_timeout)
+    gate_script = Path(__file__).parent / "gate" / "security_scan.py"
+    try:
+        cmd_args = [sys.executable, str(gate_script), "--layers"]
+        if getattr(args, "json_output", False):
+            cmd_args.append("--json")
+        result = _sp.run(
+            cmd_args, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=30,
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            print(result.stdout.strip())
+            return 0
+        else:
+            print(f"Gate --layers failed: {result.stderr[:200]}")
+            return 1
+    except (_sp.TimeoutExpired, Exception) as e:
+        print(f"Gate --layers error: {e}")
+        return 1
+
+
+def _print_layer_status(layers_used: list[str] | None = None) -> None:
     """打印扫描层状态摘要."""
-    layers = []
-
-    # 核心层（始终可用）
-    layers.append("正则 ✅")
-
-    # 可选层（用子进程检测，防止导入挂起）
-    optional = [
-        ("AST", "bandit"),
-        ("YARA", "yara"),
-        ("沙箱", "wasmtime"),
-    ]
-    for name, module in optional:
-        if _can_import(module):
-            layers.append(f"{name} ✅")
-        else:
-            layers.append(f"{name} ❌")
-
-    # CLI 工具
-    for name, cmd in [("CodeQL", "codeql"), ("Semgrep", "semgrep")]:
-        if shutil.which(cmd):
-            layers.append(f"{name} ✅")
-        else:
-            layers.append(f"{name} ❌")
-
-    print(f"\n扫描层状态: {' | '.join(layers)}")
-    print("提示: 运行 ssc doctor 查看完整扫描能力概览，或 pip install -r requirements-full.txt 启用全部检测层")
+    if layers_used:
+        print(f"\n扫描层已使用: {', '.join(layers_used)}")
+    else:
+        print("\n扫描层已使用: (无)")
 
 
 def cmd_route(args: argparse.Namespace) -> int:
@@ -921,6 +929,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--skill", "-s", help="扫描指定 skill")
     p_scan.add_argument("--all", "-a", action="store_true", help="全量扫描")
     p_scan.add_argument("--force", "-f", action="store_true", help="忽略缓存强制扫描")
+    p_scan.add_argument("--layers", action="store_true", help="显示扫描层可用状态")
     p_scan.add_argument("--json", action="store_true", dest="json_output", help="JSON output")
 
     # route
