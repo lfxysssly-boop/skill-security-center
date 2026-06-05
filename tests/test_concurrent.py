@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import sqlite3
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -20,8 +21,9 @@ import pytest
 
 # ───────────────────── Fixtures ─────────────────────
 
-DB_PATH = "/tmp/ssc_concurrent_test.db"
-DATA_DIR = "/tmp/ssc_test_data"
+_tmp_base = tempfile.mkdtemp(prefix="ssc_concurrent_test_")
+DB_PATH = os.path.join(_tmp_base, "ssc_concurrent_test.db")
+DATA_DIR = os.path.join(_tmp_base, "ssc_test_data")
 
 
 @pytest.fixture(autouse=True)

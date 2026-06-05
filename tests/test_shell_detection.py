@@ -68,7 +68,7 @@ malicious_func() {
         rules = [f["rule"] for f in findings]
         # 注意: name { 格式可能被 Python 的正则匹配到
         # 这里主要测试 function 关键字格式
-        assert "shell_function_def" in rules or len(findings) >= 0
+        assert "shell_function_def" in rules
 
     def test_shell_command_sub_dollar_paren(self):
         """测试: $(...) 命令替换."""
