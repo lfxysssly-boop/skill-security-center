@@ -207,7 +207,7 @@ class TestRevokeAllTokens:
 
 class TestListTokens:
     def test_list_masks_token(self, conn):
-        generate_token(conn, desc="test-list")
+        generate_token(conn, description="test-list")
         result = list_tokens(conn)
         assert len(result) == 1
         assert result[0]["token_prefix"].endswith("...")

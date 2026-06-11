@@ -157,6 +157,6 @@ class TestIsolation:
 
         scanner = IsolatedScanner(max_copy_size_mb=1)  # 限制 1MB
 
-        with scanner.isolate(large_dir) as isolated:
-            # 应该返回原始路径，不是副本
-            assert isolated == large_dir
+        with pytest.raises(ValueError, match="Skill directory too large"):
+            with scanner.isolate(large_dir) as isolated:
+                pass  # should not reach here

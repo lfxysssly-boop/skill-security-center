@@ -1,3 +1,4 @@
+from pathlib import Path
 
 def _levenshtein_distance(s1, s2):
     """Compute Levenshtein edit distance between two strings."""
@@ -19,13 +20,14 @@ def _levenshtein_distance(s1, s2):
 # === Typosquat detection ===
 
 TYPOSQUAT_PAIRS = {
-    "requests": ["reqeusts", "requesst", "requestss"],
+    "requests": ["reqeusts", "requesst", "requestss", "requets"],
     "flask": ["flaask", "flassk"],
     "numpy": ["numpi", "nunpy"],
     "pandas": ["pandaas", "pands"],
     "django": ["dajngo", "djando"],
     "beautifulsoup4": ["beautifulsoup", "beutifulsoup"],
     "urllib3": ["urrlib3", "urlib3"],
+    "express": ["expres"],
 }
 
 KNOWN_MALICIOUS_PYPI = {
@@ -80,10 +82,9 @@ def check_typosquatting(dependencies):
                 break
 
         # Check edit distance against popular packages
-        if name.lower() not in dep_names:
-            for correct in TYPOSQUAT_PAIRS:
-                dist = _levenshtein_distance(name.lower(), correct)
-                if 0 < dist <= 2 and name.lower() != correct:
+        for correct in TYPOSQUAT_PAIRS:
+            dist = _levenshtein_distance(name.lower(), correct)
+            if 0 < dist <= 2 and name.lower() != correct:
                     findings.append({
                         "type": "typosquat_edit_distance",
                         "name": name,

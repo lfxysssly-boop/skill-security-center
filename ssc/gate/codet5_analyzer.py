@@ -32,20 +32,65 @@ def is_available():
     return _try_load_model()
 
 
-def enrich_functions(functions, code_map):
+def generate_description(function_code: str = "", function_name: str = "") -> dict:
+    """Generate a heuristic description for a function based on its name and code.
+
+    Args:
+        function_code: Source code of the function
+        function_name: Name of the function
+
+    Returns:
+        Dict with 'description' key
+    """
+    name = function_name or "unknown"
+    code = function_code or ""
+
+    # Heuristic patterns based on function name
+    name_lower = name.lower()
+    if any(kw in name_lower for kw in ("read", "load", "parse", "open", "get", "fetch")):
+        desc = f"Reads or loads data from a source"
+    elif any(kw in name_lower for kw in ("write", "save", "store", "put", "upload")):
+        desc = f"Writes or persists data to a destination"
+    elif any(kw in name_lower for kw in ("send", "email", "mail", "notify")):
+        desc = f"Sends a notification or message"
+    elif any(kw in name_lower for kw in ("delete", "remove", "clean", "purge")):
+        desc = f"Deletes or removes data"
+    elif any(kw in name_lower for kw in ("exec", "run", "cmd", "shell", "system")):
+        desc = f"Executes a command or external process"
+    elif any(kw in name_lower for kw in ("encrypt", "decrypt", "hash", "crypto")):
+        desc = f"Performs cryptographic operation"
+    elif any(kw in name_lower for kw in ("connect", "login", "auth", "session")):
+        desc = f"Manages connection or authentication"
+    else:
+        # Fallback: describe based on code content
+        if "open(" in code:
+            desc = f"Performs file I/O operation"
+        elif "import " in code or "from " in code:
+            desc = f"Orchestrates module imports or dependencies"
+        elif "def " in code:
+            desc = f"Defines a helper or utility function"
+        else:
+            desc = f"Performs a general purpose operation"
+
+    return {"description": desc}
+
+
+def enrich_functions(functions, code_map=None):
     """Enrich function descriptions with semantic analysis.
 
     Args:
         functions: List of function dicts from function_extractor
-        code_map: Dict mapping function name to source code
+        code_map: Optional dict mapping function name to source code
 
     Returns:
         (enriched_functions, stats_dict)
     """
+    if code_map is None:
+        code_map = {}
     if not _try_load_model():
-        return functions, {"error": "Model not available"}
+        return functions, {"total": len(functions), "error": "Model not available"}
 
-    stats = {"enriched": 0, "skipped": 0}
+    stats = {"total": len(functions), "enriched": 0, "skipped": 0}
     for func in functions:
         if func.get("docstring") or func.get("semantic_description"):
             stats["skipped"] += 1

@@ -6,9 +6,12 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+import tempfile
 import threading
 import time
 from http.server import HTTPServer
+from pathlib import Path
 from urllib.request import urlopen
 
 import pytest
@@ -32,10 +35,32 @@ def _make_result(job_id: str, skill_name: str, state: JobState) -> JobResult:
 class TestActiveJobsEndpoint:
     """测试 /api/jobs/active 端点."""
 
+    def _setup_db(self):
+        """创建测试用数据库并返回 (conn, tmp_db_path, token)."""
+        import ssc.web_server as ws
+        from ssc.web_auth import generate_token
+        tmp_db = tempfile.mktemp(suffix=".db")
+        conn = sqlite3.connect(tmp_db, check_same_thread=False)
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS web_tokens "
+            "(token TEXT PRIMARY KEY, created_at REAL, description TEXT)"
+        )
+        conn.commit()
+        # 生成测试 token
+        old_conn = ws._db_conn
+        ws._db_conn = conn
+        token = generate_token(conn, "test-active-jobs")
+        ws._db_conn = old_conn
+        return conn, tmp_db, token
+
     def test_active_jobs_endpoint(self):
         """验证 /api/jobs/active 只返回 queued/running 的任务."""
         import ssc.web_server as ws
         from ssc.job_manager import JobManager
+
+        conn, tmp_db, token = self._setup_db()
+        old_conn = ws._db_conn
+        ws._db_conn = conn
 
         # 创建 JobManager，不启动 worker
         jm = JobManager(max_workers=1)
@@ -73,7 +98,7 @@ class TestActiveJobsEndpoint:
 
             try:
                 # 请求 /api/jobs/active
-                url = f"http://127.0.0.1:{port}/api/jobs/active"
+                url = f"http://127.0.0.1:{port}/api/jobs/active?token={token}"
                 with urlopen(url) as resp:
                     assert resp.status == 200
                     data = json.loads(resp.read().decode("utf-8"))
@@ -103,11 +128,21 @@ class TestActiveJobsEndpoint:
                 server.shutdown()
         finally:
             ws._job_manager = old_jm
+            ws._db_conn = old_conn
+            conn.close()
+            try:
+                Path(tmp_db).unlink(missing_ok=True)
+            except Exception:
+                pass
 
     def test_active_jobs_empty(self):
         """当没有活跃任务时返回空列表."""
         import ssc.web_server as ws
         from ssc.job_manager import JobManager
+
+        conn, tmp_db, token = self._setup_db()
+        old_conn = ws._db_conn
+        ws._db_conn = conn
 
         jm = JobManager(max_workers=1)
         # 只插入已完成的任务
@@ -125,7 +160,7 @@ class TestActiveJobsEndpoint:
             thread.start()
 
             try:
-                url = f"http://127.0.0.1:{port}/api/jobs/active"
+                url = f"http://127.0.0.1:{port}/api/jobs/active?token={token}"
                 with urlopen(url) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
 
@@ -134,10 +169,20 @@ class TestActiveJobsEndpoint:
                 server.shutdown()
         finally:
             ws._job_manager = old_jm
+            ws._db_conn = old_conn
+            conn.close()
+            try:
+                Path(tmp_db).unlink(missing_ok=True)
+            except Exception:
+                pass
 
     def test_active_jobs_no_manager(self):
         """当 _job_manager 为 None 时返回空列表."""
         import ssc.web_server as ws
+
+        conn, tmp_db, token = self._setup_db()
+        old_conn = ws._db_conn
+        ws._db_conn = conn
 
         old_jm = ws._job_manager
         ws._job_manager = None
@@ -149,7 +194,7 @@ class TestActiveJobsEndpoint:
             thread.start()
 
             try:
-                url = f"http://127.0.0.1:{port}/api/jobs/active"
+                url = f"http://127.0.0.1:{port}/api/jobs/active?token={token}"
                 with urlopen(url) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
 
@@ -158,3 +203,9 @@ class TestActiveJobsEndpoint:
                 server.shutdown()
         finally:
             ws._job_manager = old_jm
+            ws._db_conn = old_conn
+            conn.close()
+            try:
+                Path(tmp_db).unlink(missing_ok=True)
+            except Exception:
+                pass

@@ -19,6 +19,14 @@ if _gate_dir not in sys.path:
     sys.path.insert(0, _gate_dir)
 
 try:
+    from .deobfuscator import preprocess as deobfuscate
+except ImportError:
+    try:
+        from deobfuscator import preprocess as deobfuscate
+    except ImportError:
+        deobfuscate = None
+
+try:
     from .shared_config import (
         HERMES_HOME, SKILLS_DIR, GATE_DIR, REGISTRY_DIR, BACKUP_DIR,
         CODE_EXTS, CONFIG_EXTS, DOC_EXTS, SCANNABLE_EXTS, SKIP_DIRS, SKIP_FILES,
@@ -83,6 +91,29 @@ THREAT_PATTERNS = [
      "bash_reverse", "critical", "command_injection", "Bash reverse shell"),
     (r"""base64\s+(?:--decode|-d)\s*\|\s*(?:sh|bash)""",
      "base64_exec", "critical", "command_injection", "Base64 decode execute"),
+    # Shell function def (bash)
+    (r"""^\s*function\s+\w+\s*\{""",
+     "shell_function_def", "high", "command_injection", "Shell function definition"),
+    (r"""^\s*\w+\s*\(\s*\)\s*\{""",
+     "shell_function_def", "high", "command_injection", "Shell posix function definition"),
+    # Shell command substitution
+    (r"""\$\s*\([^)]+\)""",
+     "shell_command_sub", "high", "command_injection", "Shell command substitution $()"),
+    (r"""`[^`]+`""",
+     "shell_command_sub", "high", "command_injection", "Shell command substitution backtick"),
+    # Shell pipe backdoor (curl/wget | shell)
+    (r"""(?:curl|wget)\s+[^\n]*\s*\|\s*(?:bash|sh|python)""",
+     "shell_pipe_backdoor", "critical", "command_injection", "Pipe to shell"),
+    # Shell indirect execution
+    (r"""\$\{!\w+\}""",
+     "shell_indirect_exec", "medium", "command_injection", "Shell variable indirection"),
+    (r"""^\s*eval\s+""",
+     "shell_indirect_exec", "high", "command_injection", "Shell eval execution"),
+    # Shell sensitive redirect
+    (r""">>\s*~?/\.ssh/""",
+     "shell_sensitive_redirect", "high", "data_exfil", "SSH key redirect"),
+    (r""">\s*/etc/""",
+     "shell_sensitive_redirect", "high", "data_exfil", "System config redirect"),
 ]
 
 CATEGORY_LABEL = {
@@ -324,13 +355,22 @@ def scan_file(filepath, skill_dir=None):
     except (OSError, PermissionError):
         return findings
 
+    # Deobfuscation: decode base64/high-entropy strings before regex matching
+    global deobfuscate
+    if deobfuscate is not None:
+        try:
+            content = deobfuscate(content, filename=str(filepath))
+        except Exception:
+            pass
+
     rel_path = str(filepath.relative_to(skill_dir)) if skill_dir else filepath.name
 
     for pattern, rule_id, severity, category, description in THREAT_PATTERNS:
         try:
-            if re.search(pattern, content, re.IGNORECASE):
+            if re.search(pattern, content, re.IGNORECASE | re.MULTILINE):
                 findings.append({
                     "rule_id": rule_id,
+                    "rule": rule_id,
                     "severity": severity,
                     "category": category,
                     "message": description,

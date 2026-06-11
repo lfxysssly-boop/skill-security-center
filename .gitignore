@@ -17,7 +17,7 @@ env/
 *.swo
 
 # === SSC Data (user private) ===
-data/
+/data/
 !data/.gitkeep
 
 # === Tests ===
@@ -65,3 +65,7 @@ build/
 dist/
 *.whl
 *.tar.gz
+
+# === Claude Code ===
+.claude/
+CLAUDE_CODE_HANDOFF.md
