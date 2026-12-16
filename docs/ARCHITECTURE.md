@@ -7,17 +7,17 @@ It operates without requiring an AI agent or consuming API tokens.
 
 ## Layer Architecture
 
-`	ext
+```text
 CLI / Web UI
     |
 Scanner Layer (SecurityGateProvider protocol, CachedScanner, JobManager)
     |
-Security Engine (42 threat rules, deobfuscator, supply chain checker)
+Security Engine (26 regex patterns and deobfuscation; optional Bandit/Tree-sitter)
     |
-Isolation Layer (L1: WASM, L2: Process+AuditHook, L3: AuditHook only)
+Optional components (not implicitly part of a scan)
     |
 Data Layer (SQLite WAL, JSON index, identity cards)
-` 
+```
 
 ## Key Design Decisions
 
@@ -37,7 +37,7 @@ Data Layer (SQLite WAL, JSON index, identity cards)
 | scanner.py | SecurityGateProvider protocol + CachedScanner |
 | job_manager.py | Concurrency control + circuit breaker |
 | router.py | BM25 skill routing with feedback boost |
-| gate/security_scan.py | Core engine (42 threat rules) |
+| gate/security_scan.py | Core static code/config scan (26 regex patterns) |
 | gate/sandbox.py | Three-layer sandbox executor |
 | gate/identity_signer.py | ECDSA identity card signing |
 | gate/deobfuscator.py | Entropy detection + recursive decoding |

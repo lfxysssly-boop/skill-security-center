@@ -32,7 +32,7 @@ jobs:
       - name: Focused functional tests (not the full suite)
         run: >-
           python -m pytest tests/test_cli_entry.py tests/test_models.py tests/test_router.py
-          tests/test_feedback.py tests/test_maintenance.py -q --tb=short --junitxml=test-results.xml
+          tests/test_feedback.py tests/test_maintenance.py tests/test_workflow.py -q --tb=short --junitxml=test-results.xml
       - name: CLI smoke check
         run: python -m ssc --help
 
@@ -56,6 +56,14 @@ jobs:
           python -m pip install --no-index dist/*.whl
           python -m pip check
           python -I scripts/check_install.py
+      - name: Exercise installed CLI and dashboard from outside the checkout
+        shell: bash
+        run: |
+          source "$RUNNER_TEMP/ssc-wheel/bin/activate"
+          python -m pip install "pytest>=8,<9"
+          cp tests/test_workflow.py "$RUNNER_TEMP/ssc-wheel/"
+          cd "$RUNNER_TEMP/ssc-wheel"
+          python -m pytest test_workflow.py -q --tb=short
 
   lint:
     runs-on: ubuntu-latest
@@ -70,8 +78,8 @@ jobs:
       - name: Block critical package issues and fully lint new checks
         run: |
           ruff check --select E9,F63,F7,F82 ssc/
-          ruff check scripts/check_*.py
-          ruff format --check scripts/check_*.py
+          ruff check scripts/check_*.py tests/test_workflow.py
+          ruff format --check scripts/check_*.py tests/test_workflow.py
       - name: Report existing debt and block growth over the 205c966 baseline
         run: |
           python - <<'PY'

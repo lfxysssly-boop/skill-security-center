@@ -241,7 +241,8 @@ class IdentitySigner:
         }
         return signed_card
 
-    def verify_card(self, card: dict[str, Any]) -> tuple[bool, str]:
+    @staticmethod
+    def verify_card(card: dict[str, Any], *, trusted_public_key: str | None = None) -> tuple[bool, str]:
         """验证身份证签名.
 
         Returns:
@@ -261,6 +262,10 @@ class IdentitySigner:
         try:
             sig_hex = signature_data.get("value", "")
             pub_hex = signature_data.get("public_key", "")
+            if not isinstance(sig_hex, str) or not isinstance(pub_hex, str):
+                return False, "签名/公钥格式错误"
+            if trusted_public_key is not None and (not trusted_public_key or pub_hex != trusted_public_key):
+                return False, "签发公钥与本地可信公钥不一致"
             signature = _deserialize_signature(sig_hex)
             public_key = _deserialize_public_key(pub_hex)
         except (ValueError, TypeError) as e:

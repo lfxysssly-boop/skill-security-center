@@ -12,12 +12,13 @@ import os
 import subprocess
 import sys
 import time
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Protocol
 
 from ssc.config import get_config
-from ssc.models import ScanResult, ScanStatus, ScanFinding, ThreatLevel
-from ssc.utils import get_logger, hash_skill_dir, parse_last_json
+from ssc.models import ScanFinding, ScanResult, ScanStatus
+from ssc.utils import get_logger, hash_skill_dir, is_valid_skill_name, parse_last_json, resolve_indexed_skill_dir
 
 logger = get_logger("scanner")
 
@@ -66,7 +67,7 @@ class EmbeddedProvider:
 
     def _run(self, args: list[str], timeout: int | None = None) -> subprocess.CompletedProcess[str]:
         """执行内嵌的 Security Gate."""
-        cmd = [sys.executable, str(self._gate_script)] + args
+        cmd = [sys.executable, "-X", "utf8", str(self._gate_script), *args]
         effective_timeout = timeout or self._timeout
         logger.debug(f"执行: {' '.join(cmd)} (timeout={effective_timeout}s)")
         return subprocess.run(
@@ -102,8 +103,12 @@ class EmbeddedProvider:
 
         hash_check = data.get("hash_check", {})
         status = ScanStatus.PASSED
-        if scan.get("critical", 0) > 0 or scan.get("high", 0) > 0:
+        if scan.get("error") or scan.get("files_unreadable"):
+            status = ScanStatus.ERROR
+        elif scan.get("critical", 0) > 0 or scan.get("high", 0) > 0:
             status = ScanStatus.FAILED
+        elif scan.get("files_scanned") == 0:
+            status = ScanStatus.SKIPPED
 
         return ScanResult(
             name=data.get("name", ""),
@@ -170,9 +175,10 @@ class EmbeddedProvider:
 
         try:
             data = parse_last_json(proc.stdout)
-            results = []
-            for entry in data.get("results", []):
-                results.append(self._parse_scan_result(entry, source="cli_json"))
+            entries = data.get("results")
+            if not isinstance(entries, list):
+                raise ValueError("Gate did not return a batch results list")
+            results = [self._parse_scan_result(entry) for entry in entries]
             logger.info(f"全量审计完成: {len(results)} 个 skill")
             return results
         except (ValueError, KeyError) as e:
@@ -186,6 +192,8 @@ class EmbeddedProvider:
             proc = self._run([str(path), "--json"])
         except subprocess.TimeoutExpired:
             return ScanResult(name=str(path), status=ScanStatus.TIMEOUT)
+        except OSError as exc:
+            return ScanResult(name=str(path), status=ScanStatus.ERROR, scan={"error": str(exc)})
 
         if proc.returncode != 0 and not proc.stdout.strip():
             return ScanResult(
@@ -244,54 +252,44 @@ class CachedScanner:
         self._conn = conn
 
     def scan(self, skill_name: str, skill_path: str, force: bool = False) -> ScanResult:
-        """扫描 skill（带缓存）."""
-        from ssc.loader import get_cached_scan, put_cached_scan, add_scan_history
+        """Run the scanner against the catalog path and persist non-cached results."""
+        from ssc.loader import add_scan_history, get_cached_scan, put_cached_scan
 
         cfg = get_config()
-        full_path = cfg.skills_dir / skill_path.rsplit("/SKILL.md", 1)[0] if "/SKILL.md" in skill_path else cfg.skills_dir / skill_path
-
-        # 计算当前哈希
-        current_hash = hash_skill_dir(full_path, cfg.hash_algo)
-
-        # 检查缓存
-        if not force:
-            cached = get_cached_scan(self._conn, skill_name)
-            if cached and cached.get("file_hash") == current_hash:
+        started = time.monotonic()
+        try:
+            if not is_valid_skill_name(skill_name):
+                raise ValueError("Invalid registered skill name")
+            full_path = resolve_indexed_skill_dir(cfg.skills_dir, skill_path)
+            current_hash = hash_skill_dir(full_path, cfg.hash_algo)
+        except (OSError, RuntimeError, ValueError) as exc:
+            result = ScanResult(name=skill_name, status=ScanStatus.ERROR, scan={"error": str(exc)})
+        else:
+            cached = None if force else get_cached_scan(self._conn, skill_name)
+            if cached and cached.get("file_hash") == current_hash and cached.get("indexed_dir") == str(full_path):
                 logger.info(f"缓存命中: {skill_name}")
                 return ScanResult(
                     name=skill_name,
-                    status=ScanStatus(cached.get("status", "passed")),
-                    scan=cached.get("scan", {}),
-                    critical=cached.get("critical", 0),
-                    high=cached.get("high", 0),
-                    medium=cached.get("medium", 0),
-                    low=cached.get("low", 0),
-                    layers_used=cached.get("layers_used", []),
-                    scanned_at=cached.get("scanned_at", 0),
+                    status=ScanStatus(cached["status"]),
+                    scan=cached["scan"],
+                    hash_check=cached.get("hash_check", {}),
+                    findings=[ScanFinding(**f) for f in cached.get("findings", [])],
+                    critical=cached["critical"],
+                    high=cached["high"],
+                    medium=cached["medium"],
+                    low=cached["low"],
+                    layers_used=cached["layers_used"],
+                    scanned_at=cached["scanned_at"],
                     source="cache",
                 )
 
-        # 执行扫描
-        start = time.time()
-        result = self._provider.audit(skill_name)
-        duration = time.time() - start
+            result = self._provider.scan_path(full_path)
+            result.name = skill_name
+            if result.status in (ScanStatus.PASSED, ScanStatus.FAILED):
+                entry = asdict(result)
+                entry.update(status=result.status.value, file_hash=current_hash, indexed_dir=str(full_path))
+                put_cached_scan(self._conn, skill_name, current_hash, entry)
 
-        # 写入缓存
-        cache_entry = {
-            "name": result.name,
-            "status": result.status.value,
-            "scan": result.scan,
-            "critical": result.critical,
-            "high": result.high,
-            "medium": result.medium,
-            "low": result.low,
-            "layers_used": result.layers_used,
-            "scanned_at": result.scanned_at,
-            "file_hash": current_hash,
-        }
-        put_cached_scan(self._conn, skill_name, current_hash, cache_entry)
-
-        # 写入历史
         add_scan_history(
             self._conn,
             skill_name=skill_name,
@@ -300,7 +298,7 @@ class CachedScanner:
             high=result.high,
             medium=result.medium,
             low=result.low,
-            duration=duration,
+            duration=time.monotonic() - started,
+            error=result.scan.get("error", ""),
         )
-
         return result

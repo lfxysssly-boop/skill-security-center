@@ -14,6 +14,10 @@ import hashlib
 from pathlib import Path
 from typing import Optional
 
+# A direct invocation by the installed CLI may start from any working directory.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 _gate_dir = str(Path(__file__).parent)
 if _gate_dir not in sys.path:
     sys.path.insert(0, _gate_dir)
@@ -337,9 +341,9 @@ def compute_dir_hash(skill_dir, algo="sha256"):
     if not skill_dir.is_dir():
         return f"sha256:{h.hexdigest()[:32]}"
     for f in sorted(skill_dir.rglob("*")):
-        if any(part in SKIP_DIRS for part in f.parts):
+        if any(part in SKIP_DIRS for part in f.relative_to(skill_dir).parts):
             continue
-        if f.is_file() and f.suffix in SCANNABLE_EXTS:
+        if f.is_file() and not f.is_symlink() and f.suffix in SCANNABLE_EXTS:
             try:
                 h.update(f.read_bytes())
             except (OSError, PermissionError):
@@ -349,12 +353,15 @@ def compute_dir_hash(skill_dir, algo="sha256"):
 
 def scan_file(filepath, skill_dir=None):
     """Scan a single file against all threat patterns."""
-    findings = []
     try:
         content = filepath.read_text(encoding="utf-8", errors="ignore")
-    except (OSError, PermissionError):
-        return findings
+    except OSError:
+        return []
+    return _scan_text(filepath, content, skill_dir)
 
+
+def _scan_text(filepath, content, skill_dir):
+    findings = []
     # Deobfuscation: decode base64/high-entropy strings before regex matching
     global deobfuscate
     if deobfuscate is not None:
@@ -388,18 +395,25 @@ def scan_skill_dir(skill_dir):
     all_findings = []
     critical = high = medium = low = 0
     layers_used = ["regex"]
+    files_scanned = files_unreadable = 0
 
     for filepath in sorted(skill_dir.rglob("*")):
-        if filepath.is_dir():
+        if not filepath.is_file() or filepath.is_symlink():
             continue
-        if any(part in SKIP_DIRS for part in filepath.parts):
+        if any(part in SKIP_DIRS for part in filepath.relative_to(skill_dir).parts):
             continue
         if filepath.name in SKIP_FILES:
             continue
         if filepath.suffix not in (CODE_EXTS | CONFIG_EXTS):
             continue
 
-        findings = scan_file(filepath, skill_dir)
+        try:
+            content = filepath.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            files_unreadable += 1
+            continue
+        findings = _scan_text(filepath, content, skill_dir)
+        files_scanned += 1
         all_findings.extend(findings)
 
         for f in findings:
@@ -474,6 +488,8 @@ def scan_skill_dir(skill_dir):
         "findings": all_findings,
         "skill_dir": str(skill_dir),
         "layers_used": layers_used,
+        "files_scanned": files_scanned,
+        "files_unreadable": files_unreadable,
     }
 
 
@@ -508,12 +524,59 @@ def format_report(result, skill_name=""):
         for f in result["findings"][:20]:
             layer_tag = f" [{f['layer']}]" if f.get('layer') else ""
             lines.append(f"  [{f['severity']}] {f['file']}: {f.get('message', f.get('description', ''))}{layer_tag}")
+    lines.append(f"Core files read: {result['files_scanned']} (unreadable: {result['files_unreadable']})")
     return "\n".join(lines)
 
 
 def check_description_consistency(skill_dir):
     """Check if SKILL.md description matches code functionality."""
     return []
+
+
+def _audit_catalog(json_mode):
+    """Audit only the skills in the configured catalog, not the working directory."""
+    from ssc.config import get_config
+    from ssc.loader import load_index
+    from ssc.utils import is_valid_skill_name, resolve_indexed_skill_dir
+
+    cfg = get_config()
+    try:
+        skills = load_index()
+    except (OSError, ValueError) as exc:
+        print(f"Could not read the skill index: {exc}", file=sys.stderr)
+        return 1
+
+    results = []
+    for skill in skills:
+        try:
+            if not is_valid_skill_name(skill.name):
+                raise ValueError("Invalid registered skill name")
+            directory = resolve_indexed_skill_dir(cfg.skills_dir, skill.path)
+            scan = scan_skill_dir(directory)
+        except (OSError, RuntimeError, ValueError) as exc:
+            scan = {"error": str(exc), "files_scanned": 0}
+        results.append({"name": skill.name, "scan": scan, "hash_check": {}})
+
+    if json_mode:
+        print(json.dumps({
+            "results": results,
+            "total_skills": len(results),
+            "total_issues": sum(entry["scan"].get("total", 0) for entry in results),
+        }, ensure_ascii=False))
+    else:
+        for entry in results:
+            scan = entry["scan"]
+            if "error" in scan:
+                print(f'{entry["name"]}: {scan["error"]}')
+            else:
+                print(format_report(scan, entry["name"]))
+        print(f"Catalog: {len(results)} skill(s)")
+
+    return int(not results or any(
+        entry["scan"].get("error") or entry["scan"].get("files_unreadable")
+        or not entry["scan"].get("files_scanned") or entry["scan"].get("critical") or entry["scan"].get("high")
+        for entry in results
+    ))
 
 
 def main():
@@ -540,15 +603,17 @@ def main():
                 print(f"  [{mark}] {layer['name']}: {layer['description']}")
         return
 
-    # --audit and --audit-all: extract flag, resolve name/path
+    if args == ["--audit-all"]:
+        return _audit_catalog(json_mode)
+    if "--audit-all" in args:
+        print("--audit-all takes no skill name or path", file=sys.stderr)
+        return 2
+
+    # --audit resolves a single name; positional mode accepts a path.
     audit_mode = False
     if "--audit" in args:
         args.remove("--audit")
         audit_mode = True
-    if "--audit-all" in args:
-        args.remove("--audit-all")
-        audit_mode = True
-
     if not args:
         if audit_mode:
             args = ["."]
@@ -565,14 +630,17 @@ def main():
     skill_name = skill_dir.name
     result = scan_skill_dir(skill_dir)
 
+    failed = (
+        result["critical"] or result["high"] or result["files_unreadable"] or not result["files_scanned"]
+    )
     if json_mode:
         output = {"name": skill_name, "scan": result, "hash_check": {}}
         print(json.dumps(output, ensure_ascii=False))
-        sys.exit(1 if result["critical"] > 0 else 0)
+        return int(bool(failed))
 
     print(format_report(result, skill_name))
-    sys.exit(1 if result["critical"] > 0 else 0)
+    return int(bool(failed))
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

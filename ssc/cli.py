@@ -15,11 +15,10 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import shutil
 import sqlite3
 import sys
-import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -31,113 +30,89 @@ if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):
     except Exception:
         pass
 
-from ssc.config import get_config, reset_config
+from ssc.config import get_config
 from ssc.utils import get_logger
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
-    """扫描子命令."""
-    from ssc.loader import load_index, init_db, get_scan_history
-    from ssc.scanner import EmbeddedProvider, CachedScanner
+    """Scan the skills registered in the configured catalog."""
     from ssc.job_manager import JobManager
+    from ssc.loader import find_skill_by_name, init_db, load_index
     from ssc.models import ScanJob
+    from ssc.scanner import CachedScanner, EmbeddedProvider
+    from ssc.utils import is_valid_skill_name
 
     cfg = get_config()
     logger = get_logger("cli.scan")
-
-    # --layers: query gate for layer availability and exit
-    if getattr(args, "layers", False) and not args.skill and not args.all:
+    if args.layers and not args.skill and not args.all:
         return _cmd_layers(args)
-
-    provider = EmbeddedProvider(timeout=cfg.single_scan_timeout)
-
-    if not provider.is_available():
-        logger.error(f"Security Gate 不可用: 内嵌引擎加载失败")
+    if not (args.skill or args.all):
+        logger.error("请指定 --skill NAME 或 --all")
         return 1
 
-    conn = init_db()
-    skills = load_index()
+    try:
+        skills = load_index()
+    except (OSError, ValueError) as exc:
+        logger.error(f"无法读取技能索引: {exc}")
+        return 1
+
+    provider = EmbeddedProvider(timeout=cfg.single_scan_timeout)
+    if not provider.is_available():
+        logger.error("Security Gate 不可用: 内嵌引擎加载失败")
+        return 1
 
     if args.skill:
-        # 单个 skill 扫描
-        from ssc.loader import find_skill_by_name
         skill = find_skill_by_name(skills, args.skill)
         if not skill:
             logger.error(f"Skill 不存在: {args.skill}")
             return 1
-
-        scanner = CachedScanner(provider, conn)
-        result = scanner.scan(skill.name, skill.path, force=args.force)
-        if getattr(args, "json_output", False):
-            import json as _json
-            out = {"skill": result.name, "status": result.status.value,
-                   "critical": result.critical, "high": result.high,
-                   "medium": result.medium, "low": result.low,
-                   "total_issues": result.total_issues}
-            print(_json.dumps(out, ensure_ascii=False))
+        with closing(init_db()) as conn:
+            result = CachedScanner(provider, conn).scan(skill.name, skill.path, force=args.force)
+        if args.json_output:
+            print(json.dumps(result.summary(), ensure_ascii=False))
         else:
             _print_scan_result(result)
-        return 0 if result.status.value == "passed" else 1
+        return int(result.status.value != "passed")
 
-    elif args.all:
-        # 全量扫描（含技能名校验）
-        from ssc.utils import is_valid_skill_name
-
-        valid_skills = []
-        skipped_names: list[str] = []
-        for s in skills:
-            if is_valid_skill_name(s.name):
-                valid_skills.append(s)
-            else:
-                skipped_names.append(s.name)
-                logger.warning(f"跳过非法技能名: {s.name}")
-
-        jm = JobManager()
-        jobs = [ScanJob(skill_name=s.name, skill_path=s.path) for s in valid_skills]
-
-        def executor(job: ScanJob) -> Any:
+    skipped_names = [skill.name for skill in skills if not is_valid_skill_name(skill.name)]
+    jobs = [ScanJob(skill_name=s.name, skill_path=s.path) for s in skills if is_valid_skill_name(s.name)]
+    if jobs:
+        with closing(init_db()) as conn:
             scanner = CachedScanner(provider, conn)
-            return scanner.scan(job.skill_name, job.skill_path, force=args.force)
-
-        def progress(current: int, total: int, result: Any) -> None:
-            pct = current / total * 100
-            status = result.result.status.value if result.result else result.state.value
-            logger.info(f"[{current}/{total}] {pct:.0f}% {result.skill_name}: {status}")
-
-        results = jm.run_batch(jobs, executor, on_progress=progress)
-
-        # 统计
-        completed = sum(1 for r in results if r.state.value == "completed")
-        failed = sum(1 for r in results if r.state.value == "failed")
-        passed = sum(
-            1 for r in results
-            if r.result is not None and r.result.status.value == "passed"
-        )
-        print(f"\n📊 扫描完成: {len(results)} 个 skill")
-        print(f"   ✅ 通过: {passed}")
-        print(f"   ❌ 失败: {completed - passed}")
-        print(f"   ⚠️  错误: {failed}")
-        if skipped_names:
-            print(f"   🚫 跳过(非法名): {len(skipped_names)}")
-            for n in skipped_names[:5]:
-                print(f"      └─ {n}")
-            if len(skipped_names) > 5:
-                print(f"      └─ ...及 {len(skipped_names) - 5} 个其他")
-
-        # 显示高危
-        critical = [
-            r for r in results
-            if r.result is not None and (r.result.critical > 0 or r.result.high > 0)
-        ]
-        if critical:
-            print(f"\n🚨 高危 Skill ({len(critical)}):")
-            for r in critical[:10]:
-                print(f"   {r.skill_name}: C={r.result.critical} H={r.result.high}")
-
-        return 0
+            results = JobManager().run_batch(jobs, lambda job: scanner.scan(
+                job.skill_name, job.skill_path, force=args.force,
+            ))
     else:
-        logger.error("请指定 --skill NAME 或 --all")
-        return 1
+        results = []
+
+    reports = [
+        item.result.summary() if item.result is not None else {
+            "skill": item.skill_name,
+            "status": "timeout" if item.state.value == "timeout" else "error",
+            "reason": item.error,
+            "files_scanned": 0,
+        }
+        for item in results
+    ]
+    passed = sum(row["status"] == "passed" for row in reports)
+    failed = sum(row["status"] == "failed" for row in reports)
+    skipped = sum(row["status"] == "skipped" for row in reports)
+    errors = len(reports) - passed - failed - skipped
+    if args.json_output:
+        print(json.dumps({
+            "results": reports, "passed": passed, "failed": failed,
+            "skipped": skipped, "errors": errors, "invalid_names": skipped_names,
+        }, ensure_ascii=False))
+    else:
+        print(f"扫描结果: {len(reports)} 个；通过 {passed}、需复核 {failed}、跳过 {skipped}、错误 {errors}")
+        for row in reports:
+            reason = f" ({row['reason']})" if row["reason"] else ""
+            print(f"   {row['skill']}: {row['status']} | 已读文件 {row['files_scanned']}{reason}")
+        if skipped_names:
+            print(f"   跳过非法名: {len(skipped_names)}")
+        if not reports:
+            print("索引没有可扫描的技能。请确认 SSC_SKILLS_DIR 和 .index.json。")
+    return int(not reports or bool(skipped_names) or passed != len(reports))
 
 
 def _print_scan_result(result: Any) -> None:
@@ -147,6 +122,7 @@ def _print_scan_result(result: Any) -> None:
         "failed": "❌",
         "error": "⚠️",
         "timeout": "⏰",
+        "skipped": "➖",
     }
     emoji = status_emoji.get(result.status.value, "❓")
     print(f"{emoji} {result.name}: {result.status.value}")
@@ -155,18 +131,20 @@ def _print_scan_result(result: Any) -> None:
     if result.findings:
         for f in result.findings[:5]:
             print(f"   └─ [{f.severity}] {f.message[:80]}")
+    summary = result.summary()
+    print(f"   已读代码/配置文件: {summary['files_scanned']}（无法读取: {summary['files_unreadable']}）")
+    if summary["reason"]:
+        print(f"   {summary['reason']}")
     _print_layer_status(result.layers_used)
 
 
 def _cmd_layers(args: argparse.Namespace) -> int:
     """Query gate for scanning layer availability."""
     import subprocess as _sp
-    from ssc.scanner import EmbeddedProvider
-    cfg = get_config()
-    provider = EmbeddedProvider(timeout=cfg.single_scan_timeout)
-    gate_script = Path(__file__).parent / "gate" / "security_scan.py"
+
     try:
-        cmd_args = [sys.executable, str(gate_script), "--layers"]
+        script = Path(__file__).parent / "gate" / "security_scan.py"
+        cmd_args = [sys.executable, "-X", "utf8", str(script), "--layers"]
         if getattr(args, "json_output", False):
             cmd_args.append("--json")
         result = _sp.run(
@@ -214,9 +192,9 @@ def cmd_route(args: argparse.Namespace) -> int:
                                   "freedom": r.freedom, "description": r.description,
                                   "reasons": r.reasons, "boost_reason": r.boost_reason})
         print(_json.dumps({"results": route_results}, ensure_ascii=False))
-    elif results and results[0].name == "(no match)":
+    elif not results or results[0].name == "(no match)":
         print("⚠️  无匹配 skill，走默认流程")
-        if results[0].reasons:
+        if results and results[0].reasons:
             print(f"   {results[0].reasons[0]}")
     else:
         for i, r in enumerate(results):
@@ -243,6 +221,17 @@ def cmd_quality(args: argparse.Namespace) -> int:
     evaluated = evaluate_all(cfg.skills_dir, skills)
     dist = grade_distribution(evaluated)
 
+    top_n = args.top or 10
+    if getattr(args, "json_output", False):
+        import json as _json
+        print(_json.dumps({"total": len(evaluated), "distribution": dist,
+                            "bottom": [{"name": e["name"], "score": e["total"],
+                                         "grade": e["grade"], "use_count": e["use_count"],
+                                         "issues": e["issues"][:3]}
+                                        for e in sorted(evaluated, key=lambda x: x["total"])[:top_n]]},
+                           ensure_ascii=False))
+        return 0
+
     print("📊 Skill 质量评估报告")
     print("=" * 60)
     print(f"总计: {len(evaluated)} 个 skill")
@@ -254,7 +243,6 @@ def cmd_quality(args: argparse.Namespace) -> int:
         bar = "█" * (count // 3)
         print(f"  {g}: {count:4d} {bar}")
 
-    top_n = args.top or 10
     print(f"\n📉 Bottom {top_n} (最需改进):")
     for e in sorted(evaluated, key=lambda x: x["total"])[:top_n]:
         print(
@@ -264,74 +252,51 @@ def cmd_quality(args: argparse.Namespace) -> int:
         for issue in e["issues"][:2]:
             print(f"    └─ {issue}")
 
-    if getattr(args, "json_output", False):
-        import json as _json
-        print(_json.dumps({"total": len(evaluated), "distribution": dist,
-                            "bottom": [{"name": e["name"], "score": e["total"],
-                                         "grade": e["grade"], "use_count": e["use_count"],
-                                         "issues": e["issues"][:3]}
-                                        for e in sorted(evaluated, key=lambda x: x["total"])[:top_n]]},
-                           ensure_ascii=False))
     return 0
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
-    """身份证验证子命令."""
-    from ssc.loader import load_index, find_skill_by_name
-    from ssc.utils import hash_skill_dir, is_valid_skill_name
-    from ssc.scanner import EmbeddedProvider
+    """Verify that the indexed skill matches an existing locally trusted identity."""
+    from ssc.gate.identity_signer import IdentitySigner
+    from ssc.loader import find_skill_by_name, load_index
+    from ssc.utils import hash_skill_dir, is_valid_skill_name, resolve_indexed_skill_dir
 
     if not is_valid_skill_name(args.name):
         print(f"❌ 非法技能名: {args.name}")
         return 1
-
     cfg = get_config()
-    skills = load_index()
-
-    skill = find_skill_by_name(skills, args.name)
-    if not skill:
-        print(f"❌ Skill 不存在: {args.name}")
+    try:
+        skill = find_skill_by_name(load_index(), args.name)
+        if not skill:
+            print(f"❌ Skill 不存在: {args.name}")
+            return 1
+        directory = resolve_indexed_skill_dir(cfg.skills_dir, skill.path)
+        id_file = cfg.data_dir / "registry" / f"{args.name}.json"
+        if not id_file.is_file():
+            print(f"⚠️  无身份证: {args.name}")
+            return 1
+        card = json.loads(id_file.read_text(encoding="utf-8"))
+        if not isinstance(card, dict) or card.get("name") != args.name:
+            print("❌ 身份证与索引技能名称不一致")
+            return 1
+        current_hash = hash_skill_dir(directory, cfg.hash_algo)
+        if current_hash != card.get("hash"):
+            print(f"❌ {args.name}: 哈希不一致")
+            return 1
+        trusted_file = cfg.data_dir / "keys" / "ecdsa_public.key"
+        if not trusted_file.is_file():
+            print("❌ 缺少本地可信公钥")
+            return 1
+        key = trusted_file.read_text(encoding="ascii").strip()
+        sig_valid, sig_reason = IdentitySigner.verify_card(card, trusted_public_key=key)
+        if not sig_valid:
+            print(f"❌ 签名无效: {sig_reason}")
+            return 1
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"❌ 无法验证技能身份证: {exc}")
         return 1
 
-    skill_dir = cfg.skills_dir / skill.skill_dir
-    current_hash = hash_skill_dir(skill_dir, cfg.hash_algo)
-
-    # 查找身份证
-    from ssc.gate.shared_config import REGISTRY_DIR
-    registry_dir = REGISTRY_DIR
-    id_file = registry_dir / f"{args.name}.json"
-    if not id_file.exists():
-        print(f"⚠️  无身份证: {args.name}")
-        print(f"   当前目录哈希: {current_hash[:16]}...")
-        return 0
-
-    id_card = json.loads(id_file.read_text("utf-8"))
-    stored_hash = id_card.get("hash", "")
-
-    if current_hash == stored_hash:
-        print(f"✅ {args.name}: 哈希一致")
-    else:
-        print(f"❌ {args.name}: 哈希不一致")
-        print(f"   身份证: {stored_hash[:16]}...")
-        print(f"   当前:   {current_hash[:16]}...")
-
-    # 验证签名（P0-1）
-    from ssc.gate.identity_signer import IdentitySigner
-    signer = IdentitySigner()
-    sig_valid, sig_reason = signer.verify_card(id_card)
-    if sig_valid:
-        print(f"✅ 签名有效: {sig_reason}")
-    else:
-        print(f"🔴 签名无效: {sig_reason}")
-        print(f"   ⚠️  身份证可能已被篡改！")
-
-    # 显示威胁信息
-    threats = id_card.get("threats", [])
-    if threats:
-        print(f"   威胁: {len(threats)} 条")
-        for t in threats[:3]:
-            print(f"     └─ {t}")
-
+    print(f"✅ {args.name}: 哈希一致，签名有效")
     return 0
 
 
@@ -392,25 +357,14 @@ def check_scanning_capabilities() -> tuple[list[dict], int, int]:
     """返回扫描能力概览列表，每项包含 name / available / suggestion.
 
     Returns:
-        (results, core_count, total_count)
+        (results, available_count, total_count)
     """
     results = []
-
-    # 核心能力（始终可用）
-    core_modules = [
-        "正则威胁模式 (42条)",
-        "反混淆引擎",
-        "审计钩子",
-        "供应链检测",
-        "身份证签名",
-    ]
-    for name in core_modules:
-        results.append({"name": name, "available": True, "suggestion": None})
 
     # 可选增强（用子进程检测，防止导入挂起）
     optional_modules = [
         ("Bandit AST", "bandit", "pip install bandit>=1.7.0"),
-        ("Tree-sitter", "tree_sitter_languages", "pip install tree_sitter_languages>=2023.7"),
+        ("Tree-sitter", "tree_sitter_languages", "pip install tree_sitter==0.21.3 tree_sitter_languages==1.10.2"),
         ("YARA 规则", "yara", "pip install yara-python>=4.3.0"),
         ("二进制检测", "magic", "pip install python-magic>=0.4.27"),
         ("WASM 沙箱", "wasmtime", "pip install wasmtime>=14.0"),
@@ -443,7 +397,6 @@ def check_scanning_capabilities() -> tuple[list[dict], int, int]:
             "suggestion": "pip install torch>=2.0 transformers>=4.30（约 500MB）",
         })
 
-    core_count = sum(1 for r in results[:len(core_modules)] if r["available"])
     available_count = sum(1 for r in results if r["available"])
     return results, available_count, len(results)
 
@@ -451,8 +404,16 @@ def check_scanning_capabilities() -> tuple[list[dict], int, int]:
 def cmd_doctor(args: argparse.Namespace) -> int:
     """环境自检子命令."""
     import subprocess
+    from tempfile import TemporaryDirectory
 
-    cfg = get_config()
+    try:
+        cfg = get_config()
+    except OSError as exc:
+        print(f"❌ 数据目录: {exc}")
+        return 1
+
+    from ssc.loader import load_index
+
     checks = []
     ok_count = 0
 
@@ -463,8 +424,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     ok_count += py_ok
 
     # 2. Security Gate 脚本存在
-    from pathlib import Path as _Path
-    gate_script = _Path(__file__).parent / "gate" / "security_scan.py"
+    gate_script = Path(__file__).parent / "gate" / "security_scan.py"
     sg_exists = gate_script.exists()
     checks.append(("Security Gate 内嵌引擎", sg_exists, str(gate_script)))
     ok_count += sg_exists
@@ -482,25 +442,36 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if sg_exists:
         try:
             result = subprocess.run(
-                [sys.executable, str(gate_script), "--audit-all", "--json"],
-                capture_output=True, text=True, timeout=60,
+                [sys.executable, "-X", "utf8", str(gate_script), "--layers", "--json"],
+                capture_output=True, text=True, encoding="utf-8", timeout=30,
             )
             parsed = json.loads(result.stdout)
-            sg_json_ok = isinstance(parsed, dict)
-            sg_json_detail = f"keys={list(parsed.keys())}" if sg_json_ok else "非dict"
+            sg_json_ok = result.returncode == 0 and isinstance(parsed, list) and any(
+                isinstance(layer, dict) and layer.get("name") == "regex" and layer.get("available") is True
+                for layer in parsed
+            )
+            sg_json_detail = f"层状态: {len(parsed)} 项（未扫描）" if sg_json_ok else "无法读取层状态"
         except subprocess.TimeoutExpired:
-            sg_json_detail = "timeout(60s)"
+            sg_json_detail = "timeout(30s)"
         except json.JSONDecodeError as exc:
             sg_json_detail = f"JSON解析失败: {exc}"
         except Exception as exc:
             sg_json_detail = str(exc)[:60]
-    checks.append(("Security Gate --json", sg_json_ok, sg_json_detail))
+    checks.append(("Security Gate --layers --json", sg_json_ok, sg_json_detail))
     ok_count += sg_json_ok
 
     # 4. .index.json 存在
-    idx_exists = cfg.index_path.exists()
-    idx_size = cfg.index_path.stat().st_size / 1024 if idx_exists else 0
-    checks.append((".index.json", idx_exists, f"{idx_size:.1f}KB"))
+    index_skills = []
+    idx_exists = cfg.index_path.is_file()
+    idx_detail = "缺少索引"
+    if idx_exists:
+        try:
+            index_skills = load_index()
+            idx_detail = f"{len(index_skills)} 个目录条目"
+        except (OSError, ValueError) as exc:
+            idx_exists = False
+            idx_detail = str(exc)
+    checks.append((".index.json", idx_exists, idx_detail))
     ok_count += idx_exists
 
     # 5. Skills 目录
@@ -510,25 +481,24 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     # 6. SQLite WAL 支持
     try:
-        conn = sqlite3.connect(":memory:")
-        conn.execute("PRAGMA journal_mode=WAL;")
-        wal_ok = True
-        conn.close()
-    except Exception:
-        wal_ok = False
+        with TemporaryDirectory(dir=cfg.data_dir) as probe:
+            with closing(sqlite3.connect(Path(probe) / "doctor.db")) as conn:
+                wal_ok = conn.execute("PRAGMA journal_mode=WAL;").fetchone() == ("wal",)
+        data_writable = True
+    except (OSError, sqlite3.Error):
+        wal_ok = data_writable = False
     checks.append(("SQLite WAL", wal_ok, ""))
     ok_count += wal_ok
 
     # 7. 数据目录可写
-    cfg.ensure_dirs()
-    data_writable = cfg.data_dir.is_dir()
     checks.append(("数据目录可写", data_writable, str(cfg.data_dir)))
     ok_count += data_writable
 
     # 8. 身份证新鲜度检查
-    from ssc.utils import hash_skill_dir
-    from ssc.gate.shared_config import REGISTRY_DIR
-    registry_dir = REGISTRY_DIR
+    from ssc.loader import find_skill_by_name
+    from ssc.utils import hash_skill_dir, resolve_indexed_skill_dir
+
+    registry_dir = cfg.data_dir / "registry"
     stale_skills = []
     total_registered = 0
     if registry_dir.is_dir():
@@ -540,13 +510,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 if not skill_name or not stored_hash:
                     continue
                 total_registered += 1
-                # 递归查找技能目录（可能在子目录中）
-                skill_dir = None
-                for candidate in cfg.skills_dir.rglob(skill_name):
-                    if candidate.is_dir() and (candidate / "SKILL.md").exists():
-                        skill_dir = candidate
-                        break
-                if skill_dir is None:
+                skill = find_skill_by_name(index_skills, skill_name)
+                if not skill:
+                    stale_skills.append(f"{skill_name} (不在索引)")
+                    continue
+                try:
+                    skill_dir = resolve_indexed_skill_dir(cfg.skills_dir, skill.path)
+                except (OSError, RuntimeError, ValueError):
                     stale_skills.append(f"{skill_name} (目录不存在)")
                     continue
                 current_hash = hash_skill_dir(skill_dir)
@@ -566,7 +536,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     # 9. 身份证签名验证（P0-1）
     from ssc.gate.identity_signer import IdentitySigner
-    signer = IdentitySigner()
+    trusted_file = cfg.data_dir / "keys" / "ecdsa_public.key"
+    try:
+        trusted_key = trusted_file.read_text(encoding="ascii").strip()
+    except (OSError, ValueError):
+        trusted_key = ""
     invalid_signatures = []
     total_signed = 0
     if registry_dir.is_dir():
@@ -576,7 +550,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 if "signature" not in card:
                     continue
                 total_signed += 1
-                is_valid, reason = signer.verify_card(card)
+                is_valid, _ = IdentitySigner.verify_card(card, trusted_public_key=trusted_key)
                 if not is_valid:
                     invalid_signatures.append(card.get("name", card_file.stem))
             except Exception:
@@ -620,36 +594,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     # 扫描能力概览
     cap_results, cap_available, cap_total = check_scanning_capabilities()
-    core_names = {"正则威胁模式 (42条)", "反混淆引擎", "审计钩子", "供应链检测", "身份证签名"}
+    from ssc.gate.security_scan import THREAT_PATTERNS
 
-    print(f"\n{'=' * 60}")
-    print("📊 扫描能力概览")
-    print("=" * 60)
-
-    print("\n核心能力（始终可用）:")
-    for r in cap_results:
-        if r["name"] in core_names:
-            print(f"  ✅ {r['name']}")
-
-    print("\n可选增强:")
-    for r in cap_results:
-        if r["name"] not in core_names:
-            if r["available"]:
-                print(f"  ✅ {r['name']}")
-            else:
-                icon = "⚠️" if "500MB" in (r["suggestion"] or "") else "❌"
-                print(f"  {icon} {r['name']} → 安装命令: {r['suggestion']}")
-
-    # 判断模式
-    core_only = cap_available <= 5
-    if core_only:
-        mode = f"轻量模式（{cap_available}/{cap_total} 层可用）"
-    elif cap_available >= cap_total - 2:
-        mode = f"完整模式（{cap_available}/{cap_total} 层可用）"
-    else:
-        mode = f"部分增强（{cap_available}/{cap_total} 层可用）"
-    print(f"\n当前: {mode}")
-    print("完整安装: pip install -r requirements-full.txt")
+    print(f"\n核心扫描：代码/配置正则（{len(THREAT_PATTERNS)} 条）和反混淆预处理。")
+    print(f"可选组件检测: {cap_available}/{cap_total}（只检查导入或命令是否存在，不表示参与扫描）。")
+    for item in cap_results:
+        icon = "✅" if item["available"] else "➖"
+        print(f"  {icon} {item['name']}")
 
     if ok_count < len(checks):
         return 1
@@ -670,7 +621,7 @@ def cmd_web(args: argparse.Namespace) -> int:
         conn = init_db()
         token = generate_token(conn, "manual-regenerate")
         print(f"🔑 新 Token: {token}")
-        print(f"   URL: http://{cfg.web_host}:{cfg.web_port}/?token={token}")
+        print(f"   在本机 SSC Dashboard 粘贴此 Token（http://{cfg.web_host}:{cfg.web_port}/）")
         return 0
 
     if args.revoke_token:

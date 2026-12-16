@@ -26,13 +26,17 @@ def load_index() -> list[SkillMeta]:
         logger.warning(f".index.json 不存在: {cfg.index_path}")
         return []
 
-    data = json.loads(cfg.index_path.read_text("utf-8"))
+    data = json.loads(cfg.index_path.read_text("utf-8-sig"))
+    if not isinstance(data, dict) or not isinstance(data.get("skills"), list):
+        raise ValueError("The index must be a JSON object with a skills list")
     skills: list[SkillMeta] = []
-    for entry in data.get("skills", []):
+    for entry in data["skills"]:
+        if not isinstance(entry, dict) or not all(isinstance(entry.get(k), str) for k in ("name", "path")):
+            raise ValueError("Each skill index entry must have a name and path")
         skills.append(SkillMeta(
             name=entry.get("name", ""),
             category=entry.get("category", "uncategorized"),
-            path=entry.get("path", ""),
+            path=entry["path"].replace("\\", "/"),
             description=entry.get("description", ""),
             tags=entry.get("tags", []),
             use_count=entry.get("use_count", 0),

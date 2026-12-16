@@ -13,46 +13,15 @@
 
 **自包含** — 安全扫描引擎内嵌，不依赖任何外部技能或脚本，`git clone` 即可运行
 
-**零依赖** — 核心 42 条威胁检测规则纯 Python 标准库实现，无需 pip install
+**零依赖** — 核心静态扫描不依赖非标准库。SSC 读取现有技能索引，不自动发现、安装或执行技能。
 
 ---
 
-## 🚀 快速开始
+## 🚀 本机起步
 
-```bash
-# 1. 克隆仓库
-git clone https://github.com/lfxysssly-boop/skill-security-center.git
-cd skill-security-center
+先看[本机使用与验收示例](docs/LOCAL_WORKFLOW.md)：它从一个可复制的 `SKILL.md`、无害 Python 文件和 `.index.json` 开始，走完单扫、批扫、路由、质量报告和仪表盘。已有宿主提供同格式索引时可直接读取；SSC 没有自动导入/扫描任意目录的步骤。
 
-# 2. 先验证命令入口，再启动本地服务
-python -m ssc --help
-python -m ssc web
-```
-
-另开终端运行 `curl -fsS http://127.0.0.1:18861/health`。HTTP 200 和 `status: ok` 只表明服务有响应，不代表首页、认证或技能扫描已经验证。
-
-`python -m ssc doctor` 检查本地环境，要求 `SSC_SKILLS_DIR`（默认 `~/.ssc/skills`）和其中的 `.index.json` 已存在。未配置时返回非零，不等于服务不可用。自检会写入数据目录，请使用专用的可写目录；不要在无关资料目录中运行。
-
----
-
-## 🛡️ 防御层级与安装
-
-SSC 的防御体系分为**核心层**（始终可用）和**增强层**（需额外安装依赖）：
-
-| 层级 | 能力 | 依赖 | 安装命令 |
-|------|------|------|----------|
-| 核心 | 42 条正则 + 反混淆 + 供应链检测 | 无（Python 标准库） | 无需额外安装 |
-| 核心 | 审计钩子 + 身份证签名 | 无 | 无需额外安装 |
-| 增强 | Bandit AST 深度分析 | bandit | `pip install bandit` |
-| 增强 | Tree-sitter 多语言解析 | tree_sitter_languages | `python -m pip install tree_sitter==0.21.3 tree_sitter_languages==1.10.2` |
-| 增强 | YARA 恶意模式匹配 | yara-python | `pip install yara-python` |
-| 增强 | 二进制文件检测 | python-magic | `pip install python-magic` |
-| 增强 | WASM 动态沙箱 | wasmtime | `pip install wasmtime` |
-| 增强 | CodeQL 数据流分析 | CodeQL CLI | 见 [CodeQL 下载页](https://github.com/github/codeql-cli-binaries/releases) |
-| 增强 | Semgrep 污点追踪 | semgrep | `pip install semgrep` |
-| 增强 | CodeT5 语义分析 | torch + transformers | `pip install torch transformers` |
-
-**可选的 Python 增强依赖**（不含 CodeQL CLI、Semgrep 和 CodeT5）：
+默认扫描对支持的代码和配置运行 **26 条**正则规则及反混淆预处理。运行 `ssc scan --layers` 查看组件状态，查看每次扫描的 `layers_used` 确认实际参与。可选 Bandit 和 Tree-sitter 在匹配的文件类型上执行静态分析。源码中的其他增强组件不一定由这一入口调用。
 
 ```bash
 python -m pip install -r requirements-full.txt
@@ -60,7 +29,7 @@ python -m pip check
 python -I scripts/check_optional.py
 ```
 
-检查脚本实际解析一行普通 Python 赋值，验证两个 Tree-sitter 包的接口兼容性。Linux 还需要系统库 `libmagic`。Windows 请使用与平台匹配的 libmagic 安装方式；不要把 Linux 镜像构建当作 Windows 验证。
+这是可选依赖可用性检查，不证明所有增强组件已参与扫描。Linux 还需系统库 `libmagic`；Windows 使用相匹配的 libmagic 安装方式。Tree-sitter 版本搭配见依赖清单。
 
 ---
 
@@ -84,6 +53,7 @@ docker compose build
 docker compose up -d --wait
 curl -fsS http://127.0.0.1:18861/health
 docker compose logs --tail 20 ssc
+docker compose exec ssc ssc web --regenerate-token
 
 # 增强版是独立 CLI 镜像，默认显示帮助，不启动 Web 服务
 docker build -f Dockerfile.full -t ssc:full .
@@ -95,30 +65,9 @@ Compose 仅在宿主机 127.0.0.1 发布端口。默认不打包用户数据和�
 
 ---
 
-## 🏗️ 架构
+## 工作方式
 
-```
-SSC (完全自包含)
-├── ssc/gate/                    ← 内嵌安全引擎（42 条规则，零依赖）
-│   ├── security_scan.py         ← 主扫描器（集成所有子模块）
-│   ├── code_patterns.py         ← AST 功能模式识别（文件读写、HTTP 请求等）
-│   ├── deobfuscator.py          ← 反混淆（base64/hex/字符串拼接还原）
-│   ├── supply_chain_checker.py  ← 供应链检测（Levenshtein typosquatting）
-│   ├── identity_signer.py       ← 身份证 ECDSA 签名
-│   ├── sandbox.py               ← 三层降级沙箱（WASM/进程/audit hook）
-│   ├── isolation.py             ← 扫描隔离 + 审计钩子
-│   ├── binary_checker.py        ← 二进制文件检测（含 YARA Layer 4，可选，需 pip install yara-python）
-│   ├── codet5_analyzer.py       ← ML 代码分析（可选，需 torch）
-│   ├── bandit_scanner.py        ← Bandit AST 深度扫描（可选，需 pip install bandit）
-│   ├── tree_sitter_scanner.py   ← 多语言 AST 解析（可选，需 pip install tree_sitter）
-│   ├── security_scan.py         ← 扫描引擎主入口（含 CodeQL/Semgrep 外部脚本接口，可选）
-│   └── references/              ← 威胁模式文档
-├── ssc/scanner.py               ← 调用内嵌引擎
-├── ssc/router.py                ← BM25 + Feedback Boost
-├── ssc/web_server.py            ← Token 认证 + 仪表盘 + /health + /api/metrics
-├── ssc/alerts.py                ← 告警通知
-└── data/                        ← 用户私有数据（身份证、扫描记录）
-```
+`ssc/loader.py` 读取索引、保存 SQLite 数据；`ssc/scanner.py` 将索引路径交给内嵌扫描器；`ssc/router.py` 做元数据匹配和反馈加权；`ssc/web_server.py` 提供本机仪表盘和历史。注册、扫描、验签是三件不同的事；没有既有卡和本机受信公钥，`verify` 不会返回成功。
 
 ---
 
@@ -130,39 +79,16 @@ CI 只运行下列功能用例，不代表全量测试。
 
 ```bash
 python -m pip install -e ".[dev]"
-python -m pytest tests/test_cli_entry.py tests/test_models.py tests/test_router.py tests/test_feedback.py tests/test_maintenance.py
+python -m pytest tests/test_cli_entry.py tests/test_models.py tests/test_router.py tests/test_feedback.py tests/test_maintenance.py tests/test_workflow.py
 ```
 
 ---
 
-## ⚠️ 能力边界
+## 使用边界
 
-### 沙箱执行环境
-
-在零依赖约束下，SSC 提供三层降级的受限执行环境：
-
-| 层级 | 模式 | 说明 | 安全性 |
-|------|------|------|--------|
-| L1 | `wasmtime` | 真 WASM 沙箱（需 `pip install wasmtime`） | ✅ 隔离能力取决于运行时与配置 |
-| L2 | `process` | 进程级隔离 + audit hook（默认） | ⚠️ 能阻止大部分常见恶意行为 |
-| L3 | `audit_hook_only` | 纯行为捕获，无进程隔离 | ⚠️ 仅捕获 Python 层面调用 |
-
-**默认模式**：L2（进程级隔离）
-
-**触发条件**：扫描发现 critical/high 级别威胁时自动启用沙箱行为捕获
-
-**能力限制**：
-- L2 进程级隔离能阻止大部分常见恶意行为，但**无法防御针对操作系统内核的逃逸攻击**
-- `resource` 模块为 Unix-only，Windows/部分 WSL 环境不可用，此时 L2 跳过资源限制但不降级到 L3
-- 审计钩子只能捕获 Python 层面的调用，**无法阻止原生系统调用或 fork 子进程**
-
-**建议**：如果你的环境中存在高价值的敏感数据，建议额外使用专用沙箱方案（如 gVisor、Firecracker）。
-
-### 其他限制
-
-- **可选增强模块**：Bandit AST、tree-sitter、CodeT5 等可选模块不可用时自动降级，不影响核心功能
-- **供应链检测**：基于 Levenshtein 距离的 typosquatting 检测有误报风险，需人工确认
-- **反混淆**：支持 hex/base32/base64 递归解码和字符串拼接还原，但无法对抗高级混淆（如控制流平坦化）
+- `/health` 只用于探活。`ssc doctor` 验证本地环境，不扫描目录。
+- 登录仪表盘：同一数据目录执行 `ssc web --regenerate-token`、`ssc web`，打开本机首页后粘贴 Token。API 仍兼容旧的查询参数认证；新界面只发请求头，不把 Token 放入页面或网页地址。
+- 扫描没有发现不等于可信，不要将结果当作运行未知技能的授权。生产部署、外部 Agent、可疑样本及各沙箱隔离边界需单独评估。
 
 ---
 
@@ -204,30 +130,6 @@ ssc doctor
 # 数据维护
 ssc maintenance --retention 90 --vacuum
 ```
-
-### 可选增强
-
-SSC 核心功能零依赖。以下为可选增强，不安装不影响核心功能：
-
-| 包 | 用途 | 不装会怎样 |
-|---|---|---|
-| `bandit` | Python AST 深度扫描 | 跳过 AST 层，用正则检测 |
-| `tree_sitter` | 多语言 AST 解析 | 跳过，用正则检测 |
-| `python-magic` | 文件类型检测 | 跳过二进制检测 |
-| `yara-python` | YARA 规则匹配 | 跳过 YARA 规则 |
-| `torch` + `transformers` | ML 代码分析 | 跳过 CodeT5 分析 |
-
----
-
-## 📊 性能基线 (SLO)
-
-| 指标 | 目标 | 实测 |
-|------|------|------|
-| 缓存命中扫描 | < 1.0s | 0.3s |
-| 首次全量扫描 | < 60s | 37s |
-| 内存占用 | < 100MB | 30.5MB |
-| 缓存命中率 | > 95% | 98.2% |
-| Docker 镜像 | < 200MB | 179MB |
 
 ---
 

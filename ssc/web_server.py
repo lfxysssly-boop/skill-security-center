@@ -17,28 +17,28 @@ Endpoints:
 from __future__ import annotations
 
 import json
-import threading
+import sqlite3
 import time
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from contextlib import closing
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import parse_qs, urlparse
 
 from ssc.config import get_config
-from ssc.loader import init_db, load_index, get_scan_history, add_feedback
-from ssc.models import ScanJob, ScanResult, ScanStatus
-from ssc.scanner import EmbeddedProvider, CachedScanner
-from ssc.router import route
+from ssc.job_manager import CircuitBreakerOpen, JobManager
+from ssc.loader import add_feedback, get_scan_history, init_db, load_index
+from ssc.models import ScanJob, ScanResult
 from ssc.quality import evaluate_all, grade_distribution
-from ssc.job_manager import JobManager
-from ssc.web_auth import get_or_create_token, require_auth
-from ssc.utils import get_logger, safe_div
+from ssc.router import get_feedback_boosts, route
+from ssc.scanner import CachedScanner, EmbeddedProvider
+from ssc.utils import get_logger
+from ssc.web_auth import require_auth
 
 logger = get_logger("web")
 
 # Global state
 _db_conn = None
 _job_manager = None
-_token = None
 _skills_cache: list = []
 _skills_cache_time = 0.0
 
@@ -46,13 +46,18 @@ _skills_cache_time = 0.0
 class SSCRequestHandler(BaseHTTPRequestHandler):
     """SSC HTTP request handler."""
 
+    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+        # Log the route, not the query string or authorization header.
+        logger.debug("%s %s %s %s", self.client_address[0], self.command, urlparse(self.path).path, code)
+
     def log_message(self, format: str, *args: Any) -> None:
-        logger.debug(f"{self.client_address[0]} {format % args}")
+        logger.debug("HTTP server message from %s", self.client_address[0])
 
     def _send_json(self, data: Any, status: int = 200) -> None:
         body = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", "http://127.0.0.1:18861")
         self.end_headers()
@@ -62,6 +67,9 @@ class SSCRequestHandler(BaseHTTPRequestHandler):
         body = html.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -90,9 +98,9 @@ class SSCRequestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
-        path = parsed.path.rstrip("/")
+        path = parsed.path.rstrip("/") or "/"
 
-        if path in ("", "/favicon.ico"):
+        if path == "/favicon.ico":
             self._handle_favicon()
             return
         if path == "/":
@@ -127,8 +135,8 @@ class SSCRequestHandler(BaseHTTPRequestHandler):
             self._handle_active_jobs()
         elif path.startswith("/api/job/"):
             self._handle_job_status(path[len("/api/job/"):])
-        elif path.startswith("/api/feedback"):
-            self._handle_feedback()
+        elif path == "/api/feedback":
+            self._send_error_json(405, "Use POST for feedback")
         elif path == "/api/whitelist":
             self._handle_whitelist()
         else:
@@ -142,10 +150,7 @@ class SSCRequestHandler(BaseHTTPRequestHandler):
         self._send_json({"status": "ok", "version": "1.0.0"})
 
     def _handle_dashboard(self) -> None:
-        global _token
-        token = _token or ""
-        html = _DASHBOARD_HTML.replace("{{TOKEN}}", token)
-        self._send_html(html)
+        self._send_html(_DASHBOARD_HTML)
 
     def _handle_status(self) -> None:
         global _skills_cache, _skills_cache_time, _db_conn
@@ -175,7 +180,11 @@ class SSCRequestHandler(BaseHTTPRequestHandler):
             self._send_error_json(404, f"Skill not found: {skill_name}")
             return
         job = ScanJob(skill_name=skill.name, skill_path=skill.path, priority=1)
-        job_id = _job_manager.submit(job)
+        try:
+            job_id = _job_manager.submit(job)
+        except CircuitBreakerOpen:
+            self._send_error_json(503, "Scans are temporarily paused; try again later")
+            return
         self._send_json({"job_id": job_id, "skill_name": skill_name, "status": "submitted"})
 
     def _handle_route(self) -> None:
@@ -185,8 +194,14 @@ class SSCRequestHandler(BaseHTTPRequestHandler):
         if not query:
             self._send_error_json(400, "Missing query parameter: q")
             return
-        results = route(query, _skills_cache)
-        self._send_json({"query": query, "results": [{"name": r.name, "score": r.score, "reasons": r.reasons} for r in results]})
+        results = route(query, _skills_cache, feedback_boosts=get_feedback_boosts(_db_conn))
+        self._send_json({
+            "query": query,
+            "results": [
+                {"name": r.name, "score": r.score, "reasons": r.reasons, "boost_reason": r.boost_reason}
+                for r in results
+            ],
+        })
 
     def _handle_quality(self) -> None:
         global _skills_cache
@@ -279,7 +294,7 @@ class SSCRequestHandler(BaseHTTPRequestHandler):
             return
         data = {"job_id": result.job_id, "skill_name": result.skill_name, "state": result.state.value, "error": result.error, "duration": result.duration}
         if result.result:
-            data["scan"] = {"status": result.result.status.value, "critical": result.result.critical, "high": result.result.high, "medium": result.result.medium, "low": result.result.low}
+            data["scan"] = result.result.summary()
         self._send_json(data)
 
     def _handle_feedback(self) -> None:
@@ -347,9 +362,23 @@ th{color:#8b949e;font-weight:600;font-size:0.85em;text-transform:uppercase}
 <div class="container">
 <header>
 <h1>SSC Dashboard</h1>
-<div id="status-bar">Loading...</div>
+<div id="status-bar" role="status">Not connected</div>
 </header>
+<div class="card">
+<form id="connect" autocomplete="off">
+<label for="token-input">Local access token</label>
+<input type="password" id="token-input" required>
+<button type="submit">Connect</button>
+<button type="button" id="refresh" disabled>Refresh</button>
+</form>
+<p>Generate a token in your own terminal with <code>ssc web --regenerate-token</code>.</p>
+</div>
 <div class="grid" id="stats"></div>
+<div class="card">
+<h3>Indexed skills</h3>
+<ul id="skills"></ul>
+<p id="scan-status" role="status"></p>
+</div>
 <div class="card">
 <h3 style="margin-bottom:12px">Scan History</h3>
 <table><thead><tr><th>Skill</th><th>Status</th><th>Critical</th><th>High</th><th>Medium</th><th>Low</th><th>Time</th></tr></thead>
@@ -361,42 +390,110 @@ th{color:#8b949e;font-weight:600;font-size:0.85em;text-transform:uppercase}
 </div>
 </div>
 <script>
-const TOKEN = "{{TOKEN}}";
-const API = (path) => path + (path.includes("?") ? "&" : "?") + "token=" + TOKEN;
-async function loadStatus() {
-try {
-const r = await fetch(API("/api/status"));
-const d = await r.json();
-document.getElementById("status-bar").textContent = "Skills: " + d.skills_count + " | Gate: " + (d.security_gate ? "OK" : "N/A") + " | v" + d.version;
-document.getElementById("stats").innerHTML =
-'<div class="card"><div class="stat-value">' + d.skills_count + '</div><div class="stat-label">Skills</div></div>' +
-'<div class="card"><div class="stat-value">' + (d.security_gate ? "Active" : "N/A") + '</div><div class="stat-label">Security Gate</div></div>';
-} catch(e) { document.getElementById("status-bar").textContent = "Error loading status"; }
+let accessToken = "";
+let refreshVersion = 0;
+let loginVersion = 0;
+const byId = id => document.getElementById(id);
+const pause = () => new Promise(resolve => setTimeout(resolve, 1000));
+
+async function api(path, method = "GET") {
+    const response = await fetch(path, {method, headers: {Authorization: "Bearer " + accessToken}});
+    if (!response.ok) {
+        if (response.status === 401) throw new Error("Token not accepted. Enter your current local token.");
+        throw new Error("Request failed (HTTP " + response.status + ")");
+    }
+    return response.json();
 }
-async function loadHistory() {
-try {
-const r = await fetch(API("/api/history"));
-const d = await r.json();
-const tbody = document.getElementById("history");
-tbody.innerHTML = (d.history || []).slice(0, 20).map(h =>
-'<tr><td>' + h.skill_name + '</td><td><span class="badge badge-' + (h.status === "passed" ? "pass" : "fail") + '">' + h.status + '</span></td>' +
-'<td>' + (h.critical||0) + '</td><td>' + (h.high||0) + '</td><td>' + (h.medium||0) + '</td><td>' + (h.low||0) + '</td>' +
-'<td>' + new Date(h.scanned_at * 1000).toLocaleString() + '</td></tr>'
-).join("");
-} catch(e) {}
+
+function textNode(tag, text) {
+    const node = document.createElement(tag);
+    node.textContent = text;
+    return node;
 }
-async function loadQuality() {
-try {
-const r = await fetch(API("/api/quality"));
-const d = await r.json();
-const el = document.getElementById("quality");
-el.innerHTML = Object.entries(d.distribution || {}).map(([g, n]) =>
-'<div><span style="font-size:2em;font-weight:700;color:' + ({A:"#3fb950",B:"#58a6ff",C:"#d29922",D:"#f85149"}[g]||"#8b949e") + '">' + g + '</span>: ' + n + '</div>'
-).join("");
-} catch(e) {}
+
+async function scan(skill, button) {
+    button.disabled = true;
+    const session = loginVersion;
+    const notice = byId("scan-status");
+    notice.textContent = "Scanning " + skill + "…";
+    try {
+        const job = await api("/api/scan/" + encodeURIComponent(skill), "POST");
+        for (let i = 0; i < 30; i++) {
+            const result = await api("/api/job/" + encodeURIComponent(job.job_id));
+            if (session !== loginVersion) return;
+            if (result.scan || !["queued", "running"].includes(result.state)) {
+                const report = result.scan;
+                notice.textContent = skill + ": " + (report ? report.status : result.state)
+                    + (report ? (report.source === "cache" ? " (cached result, " : " (")
+                       + report.files_scanned + " files in this report)" : "");
+                await refresh();
+                return;
+            }
+            await pause();
+        }
+        if (session === loginVersion) notice.textContent = "Scan still running. Refresh later to see its history.";
+    } catch (error) {
+        if (session === loginVersion) notice.textContent = error.message;
+    } finally {
+        button.disabled = false;
+    }
 }
-loadStatus(); loadHistory(); loadQuality();
-setInterval(loadStatus, 30000);
+
+async function refresh() {
+    const version = ++refreshVersion;
+    try {
+        const [status, catalog, history, quality] = await Promise.all([
+            api("/api/status"), api("/api/skills"), api("/api/history"), api("/api/quality"),
+        ]);
+        if (version !== refreshVersion) return;
+        byId("status-bar").textContent = "Skills: " + status.skills_count
+            + " | Gate script: " + (status.security_gate ? "Installed" : "Missing") + " | v" + status.version;
+        byId("stats").textContent = status.skills_count
+            ? "Select an indexed skill to scan, or view the recorded results below."
+            : "No indexed skills. Configure SSC_SKILLS_DIR and .index.json, then restart.";
+        const items = catalog.skills.map(skill => {
+            const row = textNode("li", skill.name + " (" + skill.category + ") ");
+            const button = textNode("button", "Scan");
+            button.addEventListener("click", () => scan(skill.name, button));
+            row.append(button);
+            return row;
+        });
+        byId("skills").replaceChildren(...items);
+        const rows = history.history.slice(0, 20).map(entry => {
+            const row = document.createElement("tr");
+            [entry.skill_name, entry.status, entry.critical, entry.high, entry.medium, entry.low,
+                new Date(entry.scanned_at * 1000).toLocaleString()]
+                .forEach(value => { row.insertCell().textContent = value; });
+            return row;
+        });
+        if (!rows.length) {
+            const row = document.createElement("tr");
+            const cell = row.insertCell();
+            cell.colSpan = 7;
+            cell.textContent = "No scan history yet.";
+            rows.push(row);
+        }
+        byId("history").replaceChildren(...rows);
+        byId("quality").replaceChildren(...Object.entries(quality.distribution)
+            .map(([grade, count]) => textNode("span", grade + ": " + count)));
+        byId("refresh").disabled = false;
+    } catch (error) {
+        if (version !== refreshVersion) return;
+        byId("status-bar").textContent = error.message;
+        ["stats", "skills", "history", "quality", "scan-status"].forEach(id => byId(id).replaceChildren());
+        byId("refresh").disabled = true;
+    }
+}
+
+byId("connect").addEventListener("submit", event => {
+    event.preventDefault();
+    loginVersion++;
+    byId("scan-status").replaceChildren();
+    accessToken = byId("token-input").value.trim();
+    byId("token-input").value = "";
+    refresh();
+});
+byId("refresh").addEventListener("click", refresh);
 </script>
 </body>
 </html>"""
@@ -408,29 +505,35 @@ def create_server() -> HTTPServer:
 
 
 def start_web_server() -> None:
-    global _db_conn, _job_manager, _token, _skills_cache, _skills_cache_time
+    global _db_conn, _job_manager, _skills_cache, _skills_cache_time
 
     cfg = get_config()
+    provider = EmbeddedProvider(timeout=cfg.single_scan_timeout)
+
+    def execute_job(job: ScanJob) -> ScanResult:
+        # Each worker owns its connection. Reuse the CLI scan/cache/history path.
+        with closing(sqlite3.connect(cfg.db_path, timeout=5)) as conn:
+            return CachedScanner(provider, conn).scan(job.skill_name, job.skill_path)
+
     _db_conn = init_db()
-    _token = get_or_create_token(_db_conn)
-    _job_manager = JobManager()
-    _skills_cache = load_index()
-    _skills_cache_time = time.time()
-
-    server = create_server()
-
-    logger.info(f"SSC Web server started: http://{cfg.web_host}:{cfg.web_port}")
-    logger.info(f"Token: {_token[:8]}...")
-
-    print(f"\nSSC Web Dashboard started")
-    print(f"   URL: http://{cfg.web_host}:{cfg.web_port}/?token=***")
-    print(f"   Token: {_token[:8]}...")
-    print(f"   Press Ctrl+C to stop\n")
-
     try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        logger.info("Web server stopped")
-        server.server_close()
+        _job_manager = JobManager(executor=execute_job)
+        _skills_cache = load_index()
+        _skills_cache_time = time.time()
+
+        with create_server() as server:
+            host, port = server.server_address[:2]
+            logger.info(f"SSC Web server started: http://{host}:{port}")
+            print("\nSSC Web Dashboard started")
+            print(f"   URL: http://{host}:{port}/")
+            print("   Generate a local access token: ssc web --regenerate-token")
+            print("   Press Ctrl+C to stop\n")
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                logger.info("Web server stopped")
+    finally:
         if _job_manager:
             _job_manager.stop()
+        _db_conn.close()
+        _db_conn = None

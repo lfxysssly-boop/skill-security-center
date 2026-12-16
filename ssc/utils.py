@@ -227,6 +227,18 @@ except ImportError:
     })
 
 
+def resolve_indexed_skill_dir(skills_dir: Path, skill_path: str) -> Path:
+    """Resolve an indexed SKILL.md or directory within the configured catalog."""
+    root = skills_dir.resolve()
+    entry = Path(skill_path.replace("\\", "/"))
+    if entry.name == "SKILL.md":
+        entry = entry.parent
+    directory = (root / entry).resolve()
+    if directory == root or not directory.is_relative_to(root) or not (directory / "SKILL.md").is_file():
+        raise ValueError("Indexed skill directory or SKILL.md not available in the configured catalog")
+    return directory
+
+
 def hash_skill_dir(skill_dir: Path, algo: str = "sha256") -> str:
     """计算 skill 目录哈希，与 Security Gate compute_dir_hash 对齐.
 
@@ -239,9 +251,9 @@ def hash_skill_dir(skill_dir: Path, algo: str = "sha256") -> str:
 
     for f in sorted(skill_dir.rglob("*")):
         # 跳过指定目录
-        if any(part in SKIP_DIRS for part in f.parts):
+        if any(part in SKIP_DIRS for part in f.relative_to(skill_dir).parts):
             continue
-        if f.is_file() and f.suffix in SCANNABLE_EXTS:
+        if f.is_file() and not f.is_symlink() and f.suffix in SCANNABLE_EXTS:
             try:
                 h.update(f.read_bytes())
             except (OSError, PermissionError):

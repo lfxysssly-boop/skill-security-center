@@ -1,6 +1,6 @@
 """SSC Web 认证 — Token 认证中间件.
 
-- 首次启动生成随机 Token 并打印到终端
+- 使用 ssc web --regenerate-token 在本机终端显式生成 Token
 - 所有 API 请求必须携带 ?token=... 或 Authorization: Bearer ...
 - Token 存储在 SQLite web_tokens 表中
 """
@@ -77,7 +77,7 @@ def extract_token_from_request(
         return params["token"][0]
 
     # 2. Authorization header
-    auth = headers.get("authorization", "")
+    auth = next((value for key, value in headers.items() if key.lower() == "authorization"), "")
     if auth.startswith("Bearer "):
         return auth[7:]
 

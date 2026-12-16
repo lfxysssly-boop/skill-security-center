@@ -32,7 +32,10 @@ class JobManager:
     线程安全：所有公开方法可在任意线程调用。
     """
 
-    def __init__(self, max_workers: int | None = None, _clock=None, _circuit_threshold: int | None = None) -> None:
+    def __init__(
+        self, max_workers: int | None = None, _clock=None, _circuit_threshold: int | None = None, *,
+        executor: Callable[[ScanJob], ScanResult] | None = None,
+    ) -> None:
         """初始化 JobManager.
 
         Args:
@@ -44,6 +47,7 @@ class JobManager:
         self._single_timeout = cfg.single_scan_timeout
         self._circuit_threshold = _circuit_threshold if _circuit_threshold is not None else cfg.circuit_breaker_threshold
         self._clock = _clock or time.time
+        self._executor = executor
 
         # 优先级队列：(priority, created_at, ScanJob)
         # priority: 0=normal, 1=user-triggered (high)
@@ -289,10 +293,12 @@ class JobManager:
         result.started_at = time.time()
 
         try:
-            # 导入延迟避免循环
-            from ssc.scanner import EmbeddedProvider
-            provider = EmbeddedProvider(timeout=self._single_timeout)
-            scan_result = provider.audit(job.skill_name)
+            if self._executor is not None:
+                scan_result = self._executor(job)
+            else:
+                from ssc.scanner import EmbeddedProvider
+
+                scan_result = EmbeddedProvider(timeout=self._single_timeout).audit(job.skill_name)
             result.result = scan_result
             result.state = JobState.COMPLETED
             self._record_success()
