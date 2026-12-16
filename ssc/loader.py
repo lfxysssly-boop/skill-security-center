@@ -353,22 +353,8 @@ def cleanup_old_data(conn, retention_days=90, archive_dir=None) -> dict:
     return result
 
 
-def vacuum_db(conn) -> None:
-    """执行 SQLite VACUUM（原子方式：临时文件成功后 replace 回原位）."""
-    import os
-
-    db_path = conn.execute('PRAGMA database_list').fetchone()[2]
-    if not db_path:
-        return
-
-    tmp_path = db_path + '.vacuum_tmp'
-    try:
-        # 在临时文件上 VACUUM
-        conn.execute(f"VACUUM INTO '{tmp_path}'")
-        # 成功后替换原文件
-        os.replace(tmp_path, db_path)
-    except Exception:
-        # 清理临时文件
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
-        raise
+def vacuum_db(conn: sqlite3.Connection) -> None:
+    """在无未提交事务的连接上压缩文件数据库，由 SQLite 管理锁和日志。"""
+    db_path = conn.execute("PRAGMA database_list").fetchone()[2]
+    if db_path:
+        conn.execute("VACUUM")

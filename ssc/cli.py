@@ -887,20 +887,25 @@ def cmd_feedback(args) -> int:
 
 def cmd_maintenance(args) -> int:
     """数据维护：清理旧数据 + VACUUM."""
-    from ssc.loader import init_db, cleanup_old_data, vacuum_db
+    from contextlib import closing
 
-    conn = init_db()
+    from ssc.loader import cleanup_old_data, init_db, vacuum_db
+
     retention = args.retention or 90
+    with closing(init_db()) as conn:
+        print(f'🧹 清理 {retention} 天前的数据...')
+        result = cleanup_old_data(conn, retention_days=retention)
+        print(f'   归档 scan_history: {result["archived_history"]} 条')
+        print(f'   归档 feedback: {result["archived_feedback"]} 条')
 
-    print(f'🧹 清理 {retention} 天前的数据...')
-    result = cleanup_old_data(conn, retention_days=retention)
-    print(f'   归档 scan_history: {result["archived_history"]} 条')
-    print(f'   归档 feedback: {result["archived_feedback"]} 条')
-
-    if args.vacuum:
-        print('🗜️ 执行 VACUUM...')
-        vacuum_db(conn)
-        print('   完成')
+        if args.vacuum:
+            print('🗜️ 执行 VACUUM...')
+            try:
+                vacuum_db(conn)
+            except sqlite3.Error as exc:
+                print(f'❌ VACUUM 失败: {exc}', file=sys.stderr)
+                return 1
+            print('   完成')
 
     print('✅ 维护完成')
     return 0
