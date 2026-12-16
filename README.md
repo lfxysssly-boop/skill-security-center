@@ -1,11 +1,9 @@
 # Skill Security Center (SSC)
 
-> 🛡️ AI Agent 技能安全扫描平台 — 零依赖、一键部署、自包含
+> 🛡️ AI Agent 技能安全扫描平台 — 核心功能使用 Python 标准库
 
-[![Tests](https://img.shields.io/badge/tests-163%20passing-brightgreen)]()
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
-[![Docker](https://img.shields.io/badge/docker-ready-2496ED.svg)](https://www.docker.com/)
 
 ---
 
@@ -17,28 +15,23 @@
 
 **零依赖** — 核心 42 条威胁检测规则纯 Python 标准库实现，无需 pip install
 
-**生产就绪** — SQLite WAL 模式、原子写入、断路器、ECDSA 身份证签名、Token 认证、自动恢复
-
 ---
 
 ## 🚀 快速开始
 
 ```bash
 # 1. 克隆仓库
-git clone https://github.com/ssc-project/skill-security-center.git
+git clone https://github.com/lfxysssly-boop/skill-security-center.git
 cd skill-security-center
 
-# 2. 配置 skills 目录（可选，默认扫描 ~/.ssc/skills）
-export SSC_SKILLS_DIR=/path/to/your/skills
-
-# 3. 启动 Web 界面
-python3 -m ssc web
-
-# 4. 打开浏览器
-# http://localhost:18861/?token=***
+# 2. 先验证命令入口，再启动本地服务
+python -m ssc --help
+python -m ssc web
 ```
 
-**3 条命令，30 秒内跑起来。** 不需要安装任何东西。
+另开终端运行 `curl -fsS http://127.0.0.1:18861/health`。HTTP 200 和 `status: ok` 只表明服务有响应，不代表首页、认证或技能扫描已经验证。
+
+`python -m ssc doctor` 检查本地环境，要求 `SSC_SKILLS_DIR`（默认 `~/.ssc/skills`）和其中的 `.index.json` 已存在。未配置时返回非零，不等于服务不可用。自检会写入数据目录，请使用专用的可写目录；不要在无关资料目录中运行。
 
 ---
 
@@ -51,7 +44,7 @@ SSC 的防御体系分为**核心层**（始终可用）和**增强层**（需�
 | 核心 | 42 条正则 + 反混淆 + 供应链检测 | 无（Python 标准库） | 无需额外安装 |
 | 核心 | 审计钩子 + 身份证签名 | 无 | 无需额外安装 |
 | 增强 | Bandit AST 深度分析 | bandit | `pip install bandit` |
-| 增强 | Tree-sitter 多语言解析 | tree_sitter_languages | `pip install tree_sitter_languages` |
+| 增强 | Tree-sitter 多语言解析 | tree_sitter_languages | `python -m pip install tree_sitter==0.21.3 tree_sitter_languages==1.10.2` |
 | 增强 | YARA 恶意模式匹配 | yara-python | `pip install yara-python` |
 | 增强 | 二进制文件检测 | python-magic | `pip install python-magic` |
 | 增强 | WASM 动态沙箱 | wasmtime | `pip install wasmtime` |
@@ -59,22 +52,15 @@ SSC 的防御体系分为**核心层**（始终可用）和**增强层**（需�
 | 增强 | Semgrep 污点追踪 | semgrep | `pip install semgrep` |
 | 增强 | CodeT5 语义分析 | torch + transformers | `pip install torch transformers` |
 
-**一键安装全部增强层**（不含 CodeQL CLI 和 CodeT5，因体积较大）：
+**可选的 Python 增强依赖**（不含 CodeQL CLI、Semgrep 和 CodeT5）：
 
 ```bash
-pip install -r requirements-full.txt
+python -m pip install -r requirements-full.txt
+python -m pip check
+python -I scripts/check_optional.py
 ```
 
-安装后运行 `ssc doctor` 确认各层状态。SSC 的核心功能不依赖任何增强层，零依赖开箱即用。增强层让检测深度从"血常规"升级到"全身 CT"——选择权在你手里。
-
-> **Windows 用户注意**：
-> - **建议使用 Python 3.12** 以获得全部可选依赖的预编译支持。[下载 Python 3.12](https://www.python.org/downloads/release/python-31210/)
-> - `python-magic` 在 Windows 上需要改用 `pip install python-magic-bin`
-> - `yara-python` 和 `tree_sitter_languages` 在 Python 3.14 上暂无预编译 wheel，需 Python ≤ 3.12
-> - Semgrep 官方支持 Windows，但无 Python 3.14 预编译包
-> - CodeQL CLI 需单独下载，见上方链接
-> - `wasmtime` 使用 universal wheel，支持所有 Python 版本和平台
-> - 详见 `requirements-full.txt` 中的说明
+检查脚本实际解析一行普通 Python 赋值，验证两个 Tree-sitter 包的接口兼容性。Linux 还需要系统库 `libmagic`。Windows 请使用与平台匹配的 libmagic 安装方式；不要把 Linux 镜像构建当作 Windows 验证。
 
 ---
 
@@ -83,34 +69,29 @@ pip install -r requirements-full.txt
 ### 裸机安装
 
 ```bash
-git clone https://github.com/ssc-project/skill-security-center.git
+git clone https://github.com/lfxysssly-boop/skill-security-center.git
 cd skill-security-center
 
-# 配置 skills 目录（可选）
-export SSC_SKILLS_DIR=/path/to/your/skills
-
-# 运行测试
-python3 -m pytest tests/ -v
-
-# 启动 Web
-python3 -m ssc web
-
-# 启动守护进程（后台扫描）
-python3 -m ssc watch --interval 30
+# 在虚拟环境中安装命令行入口和开发依赖
+python -m pip install -e ".[dev]"
+ssc --help
 ```
 
 ### Docker 部署
 
 ```bash
-# 构建镜像
 docker compose build
+docker compose up -d --wait
+curl -fsS http://127.0.0.1:18861/health
+docker compose logs --tail 20 ssc
 
-# 启动服务（如需挂载外部 skills 目录，编辑 docker-compose.yml）
-docker compose up -d
-
-# 查看日志
-docker logs ssc --tail 20
+# 增强版是独立 CLI 镜像，默认显示帮助，不启动 Web 服务
+docker build -f Dockerfile.full -t ssc:full .
+docker run --rm ssc:full
+docker run --rm -i ssc:full python -I - < scripts/check_optional.py
 ```
+
+Compose 仅在宿主机 127.0.0.1 发布端口。默认不打包用户数据和技能。可按 `docker-compose.yml` 中的示例将已有技能目录只读挂载到 `/app/skills`。两个镜像均以 UID/GID 10001 运行。**复用旧数据卷前先备份**，确认这个用户对 `/app/data` 及已有文件有读写权限。镜像构建不会更改旧卷所有权，请勿删除旧卷。
 
 ---
 
@@ -134,38 +115,23 @@ SSC (完全自包含)
 │   └── references/              ← 威胁模式文档
 ├── ssc/scanner.py               ← 调用内嵌引擎
 ├── ssc/router.py                ← BM25 + Feedback Boost
-├── ssc/web_server.py            ← Token 认证 + 仪表盘 + /health + /metrics
-├── ssc/notify.py                ← 告警通知
+├── ssc/web_server.py            ← Token 认证 + 仪表盘 + /health + /api/metrics
+├── ssc/alerts.py                ← 告警通知
 └── data/                        ← 用户私有数据（身份证、扫描记录）
 ```
-
-**不依赖任何外部技能、脚本或服务。** 一个 git clone，全功能可用。
-
-**可选增强模块**（标注 ⚠️ 的模块尚未实现，不影响核心功能）：
 
 ---
 
 ## 📊 测试覆盖
 
-| 类别 | 数量 | 说明 |
-|------|------|------|
-| 攻击测试 | 70 | 验证防御有效（删除防御代码则测试失败） |
-| 功能测试 | 94 | 验证逻辑正确 |
-| **总计** | **163** | 11/11 doctor 检查通过 |
+以[当前提交的 CI 记录](https://github.com/lfxysssly-boop/skill-security-center/actions/workflows/ci.yml)为准。单元测试与镜像检查独立运行。历史 Ruff 问题按基线限制总量，不代表全库已通过 lint。
 
-### 已知测试缺口
+CI 只运行下列功能用例，不代表全量测试。
 
-以下 5 个模块无专门测试，但**均不在 `scan --all` 关键路径上**：
-
-| 模块 | 功能 | 调用方式 | 风险等级 |
-|------|------|----------|----------|
-| `code_patterns.py` | AST 功能模式识别 | 仅 `--patterns` CLI | 🟡 低 |
-| `bandit_scanner.py` | Bandit AST 深度扫描 | 仅 `--bandit` CLI | 🟡 低 |
-| `tree_sitter_scanner.py` | 多语言 AST 解析 | 仅 `--tree-sitter` CLI | 🟡 低 |
-| `binary_checker.py` | 二进制文件检测 | 仅 `--binary` CLI | 🟡 低 |
-| `codet5_analyzer.py` | ML 代码分析 | 仅独立调用 | 🟡 低 |
-
-**核心安全路径测试覆盖率**: 100%（42 条正则 + 反混淆 + 供应链 + 沙箱 + 隔离 + 签名 + 白名单）
+```bash
+python -m pip install -e ".[dev]"
+python -m pytest tests/test_cli_entry.py tests/test_models.py tests/test_router.py tests/test_feedback.py tests/test_maintenance.py
+```
 
 ---
 
@@ -177,7 +143,7 @@ SSC (完全自包含)
 
 | 层级 | 模式 | 说明 | 安全性 |
 |------|------|------|--------|
-| L1 | `wasmtime` | 真 WASM 沙箱（需 `pip install wasmtime`） | ✅ 真正隔离，无法逃逸 |
+| L1 | `wasmtime` | 真 WASM 沙箱（需 `pip install wasmtime`） | ✅ 隔离能力取决于运行时与配置 |
 | L2 | `process` | 进程级隔离 + audit hook（默认） | ⚠️ 能阻止大部分常见恶意行为 |
 | L3 | `audit_hook_only` | 纯行为捕获，无进程隔离 | ⚠️ 仅捕获 Python 层面调用 |
 
@@ -224,7 +190,7 @@ ssc status
 ssc scan --all
 
 # 扫描单个技能
-ssc scan <skill-name>
+ssc scan --skill example-skill
 
 # 启动 Web 界面
 ssc web --port 18861
@@ -232,7 +198,7 @@ ssc web --port 18861
 # 启动守护进程
 ssc watch --interval 30
 
-# 系统健康检查
+# 本地环境自检（需配置技能索引）
 ssc doctor
 
 # 数据维护
@@ -268,8 +234,6 @@ SSC 核心功能零依赖。以下为可选增强，不安装不影响核心功�
 ## 📚 文档
 
 - [架构设计](docs/ARCHITECTURE.md)
-- [API 参考](docs/API.md)
-- [部署指南](docs/DEPLOYMENT.md)
 - [安全策略](docs/SECURITY.md)
 
 ---

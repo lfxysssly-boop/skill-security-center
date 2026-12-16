@@ -27,7 +27,7 @@ It operates in a zero-trust model: all skills are untrusted until scanned.
 
 | Layer | Mode | Security Level |
 |-------|------|----------------|
-| L1 | WASM (wasmtime) | True isolation, cannot escape |
+| L1 | WASM (wasmtime) | Isolation depends on runtime and configuration |
 | L2 | Process + AuditHook | Process isolation, blocks most attacks |
 | L3 | AuditHook only | Behavior capture only, no isolation |
 
@@ -35,7 +35,7 @@ It operates in a zero-trust model: all skills are untrusted until scanned.
 
 **Limitations**:
 - L2 cannot prevent kernel-level escape attacks
-- esource module is Unix-only; on Windows, L2 skips resource limits but does not degrade to L3
+- `resource` module is Unix-only; on Windows, L2 skips resource limits but does not degrade to L3
 - Audit hooks only capture Python-level calls; cannot block native system calls or fork
 
 ## Reporting Vulnerabilities
@@ -43,7 +43,7 @@ It operates in a zero-trust model: all skills are untrusted until scanned.
 If you discover a security vulnerability in SSC, please report it responsibly:
 
 1. **DO NOT** open a public GitHub issue
-2. Email: [SECURITY_EMAIL_PLACEHOLDER]
+2. Use a verified private maintainer contact or GitHub private vulnerability reporting if enabled.
 3. Include: description, reproduction steps, impact assessment
 4. We aim to acknowledge within 48 hours and patch within 7 days
 

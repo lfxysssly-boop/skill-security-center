@@ -15,8 +15,9 @@
 
 # ─── 第二层：AST 多语言深度分析 ─────────────────────────────
 bandit>=1.7.0                # Python AST 120+ 安全检查
-tree_sitter>=0.21.0          # 多语言 AST 解析
-tree_sitter_languages>=1.10.0  # Tree-sitter 语言包
+# tree_sitter_languages 1.10.2 calls the pre-0.22 Language constructor.
+tree_sitter==0.21.3
+tree_sitter_languages==1.10.2
 
 # ─── 第三层：YARA 规则 + 二进制检测 ──────────────────────────
 yara-python>=4.5.0           # YARA 恶意模式匹配（37 条规则）
