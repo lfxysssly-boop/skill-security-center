@@ -202,36 +202,48 @@ def test_document_only_skill_is_not_reported_as_scanned(catalog):
 
 
 def test_gate_batch_contract_does_not_use_current_directory(catalog):
+    # Exercise redirected stdout on a narrow code page even on Linux CI.
+    # JSON must preserve the actual catalog path, including its non-ASCII component.
+    env = {**catalog.env, "PYTHONIOENCODING": "cp1252"}
     proc = subprocess.run(
         [sys.executable, "-m", "ssc.gate.security_scan", "--audit-all", "--json"],
         cwd=catalog.cwd,
-        env=catalog.env,
+        env=env,
         text=True,
         encoding="utf-8",
+        errors="backslashreplace",
         capture_output=True,
         timeout=30,
-        check=True,
     )
+    assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
     result = json.loads(proc.stdout)
     assert result["total_skills"] == 2
     assert {r["name"]: r["scan"]["files_scanned"] for r in result["results"]} == {
         "reading-notes": 2,
         "garden-notes": 2,
     }
-    subprocess.run(
+    assert {Path(r["scan"]["skill_dir"]) for r in result["results"]} == {
+        (catalog.skills / "collection" / folder).resolve() for folder in ("reading-v1", "garden-v1")
+    }
+    provider = subprocess.run(
         [
             sys.executable,
             "-c",
-            "from ssc.scanner import EmbeddedProvider;"
-            "r=EmbeddedProvider().audit_all();"
-            "assert {x.name:x.status.value for x in r}=={'reading-notes':'passed','garden-notes':'passed'}",
+            "from pathlib import Path; from ssc.scanner import EmbeddedProvider;"
+            "provider=EmbeddedProvider(); r=provider.audit_all();"
+            "assert {x.name:x.status.value for x in r}=={'reading-notes':'passed','garden-notes':'passed'};"
+            "p=Path(r[0].scan['skill_dir']); single=provider.scan_path(p);"
+            "assert single.status.value=='passed' and Path(single.scan['skill_dir'])==p",
         ],
         cwd=catalog.cwd,
-        env=catalog.env,
-        check=True,
+        env=env,
+        text=True,
+        encoding="utf-8",
+        errors="backslashreplace",
         timeout=30,
         capture_output=True,
     )
+    assert provider.returncode == 0, (provider.returncode, provider.stdout, provider.stderr)
 
 
 def test_verify_requires_an_existing_trusted_current_identity(catalog):

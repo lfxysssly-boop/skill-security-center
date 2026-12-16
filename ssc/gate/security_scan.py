@@ -558,11 +558,12 @@ def _audit_catalog(json_mode):
         results.append({"name": skill.name, "scan": scan, "hash_check": {}})
 
     if json_mode:
+        # ASCII-escaped JSON round-trips all paths even when stdout is a legacy Windows code page.
         print(json.dumps({
             "results": results,
             "total_skills": len(results),
             "total_issues": sum(entry["scan"].get("total", 0) for entry in results),
-        }, ensure_ascii=False))
+        }, ensure_ascii=True))
     else:
         for entry in results:
             scan = entry["scan"]
@@ -595,7 +596,7 @@ def main():
     if "--layers" in args:
         status = get_layer_status()
         if json_mode:
-            print(json.dumps(status, ensure_ascii=False))
+            print(json.dumps(status, ensure_ascii=True))
         else:
             print("Scanning layers:")
             for layer in status:
@@ -635,7 +636,7 @@ def main():
     )
     if json_mode:
         output = {"name": skill_name, "scan": result, "hash_check": {}}
-        print(json.dumps(output, ensure_ascii=False))
+        print(json.dumps(output, ensure_ascii=True))
         return int(bool(failed))
 
     print(format_report(result, skill_name))
