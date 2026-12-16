@@ -30,37 +30,37 @@ if _gate_dir not in sys.path:
 SECURITY_RULES = [
     # ═══ Shell 规则 ═══
     ("bash", "shell_eval", '(command name: (command_name) @cmd (#match? @cmd "^(eval|exec)$"))', "critical", "Shell eval/exec 执行"),
-    ("bash", "shell_source", '(command name: (command_name) @cmd (#eq? @cmd "source") arguments: (arguments (word) @file))', "high", "Shell source 外部文件"),
-    ("bash", "shell_wget_pipe", '(pipeline command: (command name: (command_name) @cmd (#eq? @cmd "wget")) command: (command name: (command_name) @pipe (#match? @pipe "^(sh|bash)$")))', "critical", "wget 管道执行"),
-    ("bash", "shell_curl_pipe", '(pipeline command: (command name: (command_name) @cmd (#eq? @cmd "curl")) command: (command name: (command_name) @pipe (#match? @pipe "^(sh|bash)$")))', "critical", "curl 管道执行"),
-    ("bash", "shell_rm_recursive", '(command name: (command_name) @cmd (#eq? @cmd "rm") arguments: (arguments (word) @arg (#match? @arg "^-[a-zA-Z]*r[a-zA-Z]*f")))', "high", "rm -rf 递归删除"),
+    ("bash", "shell_source", '(command name: (command_name) @cmd (#eq? @cmd "source") argument: (word) @file)', "high", "Shell source 外部文件"),
+    ("bash", "shell_wget_pipe", '(pipeline (command name: (command_name) @cmd (#eq? @cmd "wget")) . (command name: (command_name) @pipe (#match? @pipe "^(sh|bash)$")))', "critical", "wget 管道执行"),
+    ("bash", "shell_curl_pipe", '(pipeline (command name: (command_name) @cmd (#eq? @cmd "curl")) . (command name: (command_name) @pipe (#match? @pipe "^(sh|bash)$")))', "critical", "curl 管道执行"),
+    ("bash", "shell_rm_recursive", '(command name: (command_name) @cmd (#eq? @cmd "rm") argument: (word) @arg (#match? @arg "^-[a-zA-Z]*r[a-zA-Z]*f"))', "high", "rm -rf 递归删除"),
 
     # ═══ JS/TS 规则 ═══
     ("javascript", "js_eval", '(call_expression function: (identifier) @func (#eq? @func "eval"))', "critical", "JS eval() 执行"),
     ("javascript", "js_function_constructor", '(new_expression constructor: (identifier) @func (#eq? @func "Function"))', "critical", "JS Function() 构造器"),
-    ("javascript", "js_dangerously_set", '(jsx_attribute name: (identifier) @attr (#match? @attr "dangerouslySetInnerHTML"))', "critical", "JSX dangerouslySetInnerHTML"),
+    ("javascript", "js_dangerously_set", '(jsx_attribute (property_identifier) @attr (#match? @attr "dangerouslySetInnerHTML"))', "critical", "JSX dangerouslySetInnerHTML"),
     ("javascript", "js_innerhtml", '(member_expression property: (property_identifier) @prop (#match? @prop "^(innerHTML|outerHTML)$"))', "high", "DOM innerHTML/outerHTML 操作"),
     ("javascript", "js_process_env", '(member_expression object: (identifier) @obj (#eq? @obj "process") property: (property_identifier) @prop (#eq? @prop "env"))', "medium", "process.env 访问"),
     ("javascript", "js_fs_unlink", '(call_expression function: (member_expression property: (property_identifier) @method (#eq? @method "unlinkSync")))', "high", "文件系统删除操作"),
 
     # ═══ TypeScript 规则 ═══
-    ("typescript", "ts_as_any", '(type_assertion type: (type_identifier) @type (#eq? @type "any"))', "medium", "TS as any 类型绕过"),
+    ("typescript", "ts_as_any", '(as_expression (predefined_type) @type (#eq? @type "any"))', "medium", "TS as any 类型绕过"),
     ("typescript", "ts_eval", '(call_expression function: (identifier) @func (#eq? @func "eval"))', "critical", "TS eval() 执行"),
     ("typescript", "ts_function_constructor", '(new_expression constructor: (identifier) @func (#eq? @func "Function"))', "critical", "TS Function() 构造器"),
 
     # ═══ Python 规则（补充 Bandit）═══
-    ("python", "py_exec", '(call_expression function: (identifier) @func (#eq? @func "exec"))', "critical", "Python exec() 执行"),
-    ("python", "py_eval", '(call_expression function: (identifier) @func (#eq? @func "eval"))', "critical", "Python eval() 执行"),
-    ("python", "py_os_system", '(call_expression function: (attribute object: (identifier) @obj (#eq? @obj "os") attribute: (identifier) @attr (#eq? @attr "system")))', "critical", "os.system() 命令执行"),
-    ("python", "py_subprocess_shell", '(call_expression function: (attribute object: (identifier) @obj (#eq? @obj "subprocess")) arguments: (argument_list (keyword_argument name: (identifier) @kw (#eq? @kw "shell") value: (true)) @shell_true))', "high", "subprocess shell=True"),
+    ("python", "py_exec", '(call function: (identifier) @func (#eq? @func "exec"))', "critical", "Python exec() 执行"),
+    ("python", "py_eval", '(call function: (identifier) @func (#eq? @func "eval"))', "critical", "Python eval() 执行"),
+    ("python", "py_os_system", '(call function: (attribute object: (identifier) @obj (#eq? @obj "os") attribute: (identifier) @attr (#eq? @attr "system")))', "critical", "os.system() 命令执行"),
+    ("python", "py_subprocess_shell", '(call function: (attribute object: (identifier) @obj (#eq? @obj "subprocess")) arguments: (argument_list (keyword_argument name: (identifier) @kw (#eq? @kw "shell") value: (true)) @shell_true))', "high", "subprocess shell=True"),
 ]
 
 
 
 try:
-    from .shared_config import CODE_EXTS, SKIP_DIRS, SKIP_FILES
+    from .shared_config import SKIP_DIRS, SKIP_FILES
 except ImportError:
-    from shared_config import CODE_EXTS, SKIP_DIRS, SKIP_FILES
+    from shared_config import SKIP_DIRS, SKIP_FILES
 
 def scan_with_tree_sitter(skill_dir: Path) -> dict:
     """用 tree-sitter 扫描 skill 目录"""
@@ -73,80 +73,55 @@ def scan_with_tree_sitter(skill_dir: Path) -> dict:
 
 
     findings = []
+    errors = []
     files_scanned = 0
 
-    # 语言映射
     lang_map = {
         ".py": "python",
         ".sh": "bash", ".bash": "bash",
         ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript",
-        ".ts": "typescript", ".tsx": "typescript",
+        ".ts": "typescript", ".tsx": "tsx",
     }
 
     for filepath in sorted(skill_dir.rglob("*")):
-        if filepath.is_dir():
-            if filepath.name in SKIP_DIRS:
-                continue
+        relative = filepath.relative_to(skill_dir)
+        if (any(part in SKIP_DIRS for part in relative.parts) or filepath.name in SKIP_FILES
+                or filepath.is_symlink() or not filepath.is_file()):
             continue
 
-        if not filepath.is_file():
+        language = lang_map.get(filepath.suffix.lower())
+        family = "typescript" if language == "tsx" else language
+        rules = [rule for rule in SECURITY_RULES if rule[0] == family]
+        if not rules:
             continue
-
-        suffix = filepath.suffix.lower()
-        if suffix not in lang_map:
-            continue
-
-        lang_name = lang_map[suffix]
-        if filepath.name in SKIP_FILES:
-            continue
-
-        files_scanned += 1
-
         try:
-            content = filepath.read_text(encoding="utf-8", errors="ignore")
-            lang = get_language(lang_name)
-            parser = get_parser(lang_name)
-            tree = parser.parse(content.encode("utf-8"))
+            content = filepath.read_text(encoding="utf-8")
+            lang = get_language(language)
+            tree = get_parser(language).parse(content.encode("utf-8"))
+            if tree.root_node.has_error:
+                raise ValueError("Tree-sitter could not parse the source")
 
-            # 对该语言的规则执行查询
-            for rule_lang, rule_name, query_sexp, severity, desc in SECURITY_RULES:
-                if rule_lang != lang_name:
-                    continue
-
-                try:
-                    query = lang.query(query_sexp)
-                    matches = query.matches(tree.root_node)
-
-                    for match in matches:
-                        # 提取匹配的节点信息
-                        captures = match[1] if isinstance(match, tuple) else match
-                        node = None
-                        if isinstance(captures, dict):
-                            for v in captures.values():
-                                if hasattr(v, 'start_point'):
-                                    node = v
-                                    break
-                        elif isinstance(captures, list) and captures:
-                            node = captures[0] if hasattr(captures[0], 'start_point') else None
-
-                        line = node.start_point[0] + 1 if node else 0
-                        rel_path = str(filepath.relative_to(skill_dir))
-
-                        findings.append({
-                            "file": rel_path,
-                            "line": line,
-                            "rule": rule_name,
-                            "severity": severity,
-                            "description": desc,
-                            "depth": "ast",
-                            "language": lang_name,
-                        })
-
-                except Exception:
-                    pass  # 查询执行失败不阻塞
-
+            found = []
+            for _, name, query_text, severity, description in rules:
+                # This binding's captures() applies query predicates; matches()
+                # returns structural matches even when a predicate rejects them.
+                query = lang.query(f"({query_text} @ssc_site)")
+                for match_node, capture in query.captures(tree.root_node):
+                    if capture != "ssc_site":
+                        continue
+                    found.append({
+                        "file": relative.as_posix(),
+                        "line": match_node.start_point[0] + 1,
+                        "rule": name,
+                        "severity": severity,
+                        "description": description,
+                        "depth": "ast",
+                        "language": language,
+                    })
+            findings.extend(found)
+            files_scanned += 1
         except Exception:
-            pass  # 解析失败不阻塞
+            errors.append(relative.as_posix())
 
     # 去重（同一文件同行同规则只保留一条）
     seen = set()
@@ -160,6 +135,7 @@ def scan_with_tree_sitter(skill_dir: Path) -> dict:
     return {
         "available": True,
         "findings": unique_findings,
+        "errors": errors,
         "files_scanned": files_scanned,
         "rules_checked": len(SECURITY_RULES),
     }
@@ -178,8 +154,10 @@ def format_tree_sitter_report(result: dict, skill_name: str = "") -> str:
     lines.append(f"📄 扫描文件: {result['files_scanned']} 个")
     lines.append(f"📏 检查规则: {result['rules_checked']} 条")
 
+    if result.get("errors"):
+        lines.append(f"⚠️ {len(result['errors'])} 个文件未能完成分析")
     if not result["findings"]:
-        lines.append("✅ 未发现安全问题")
+        lines.append("没有可报告的发现；请核对实际读取文件数与错误")
         return "\n".join(lines)
 
     lines.append("")

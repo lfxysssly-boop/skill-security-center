@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, urlparse
 
 from ssc.config import get_config
 from ssc.job_manager import CircuitBreakerOpen, JobManager
-from ssc.loader import add_feedback, get_scan_history, init_db, load_index
+from ssc.loader import add_feedback, get_scan_history, get_watch_report, init_db, load_index
 from ssc.models import ScanJob, ScanResult
 from ssc.quality import evaluate_all, grade_distribution
 from ssc.router import get_feedback_boosts, route
@@ -127,7 +127,9 @@ class SSCRequestHandler(BaseHTTPRequestHandler):
             self._handle_history()
         elif path == "/api/alerts":
             self._handle_alerts()
-        elif path.startswith("/api/alerts/stream"):
+        elif path == "/api/alerts/ack-all":
+            self._send_error_json(405, "Use POST to acknowledge alerts")
+        elif path == "/api/alerts/stream":
             self._handle_alerts_stream()
         elif path == "/api/metrics":
             self._handle_metrics()
@@ -157,6 +159,11 @@ class SSCRequestHandler(BaseHTTPRequestHandler):
         cfg = get_config()
         skills = _skills_cache
         provider = EmbeddedProvider()
+        try:
+            latest_watch = get_watch_report(_db_conn) if _db_conn is not None else None
+        except (sqlite3.Error, ValueError):
+            self._send_error_json(503, "Stored watch status is temporarily unavailable")
+            return
         self._send_json({
             "version": "1.0.0",
             "skills_count": len(skills),
@@ -164,6 +171,7 @@ class SSCRequestHandler(BaseHTTPRequestHandler):
             "data_dir": str(cfg.data_dir),
             "security_gate": provider.is_available(),
             "skills_cache_age": int(time.time() - _skills_cache_time) if _skills_cache_time else -1,
+            "latest_watch": latest_watch,
         })
 
     def _handle_skills(self) -> None:
@@ -220,45 +228,45 @@ class SSCRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_alerts(self) -> None:
         from ssc.alerts import get_alert_store
-        store = get_alert_store()
+
         params = self._get_query_params()
-        limit = int(params.get("limit", 50))
         if params.get("action") == "ack_all":
-            store.acknowledge_all()
-            self._send_json({"ok": True})
+            self._send_error_json(405, "Use POST /api/alerts/ack-all")
             return
-        alerts = store.recent(limit=limit)
-        stats = store.stats()
-        self._send_json({"alerts": [a.to_dict() for a in alerts], "stats": stats})
+        try:
+            limit = int(params.get("limit", 50))
+            if not 1 <= limit <= 200:
+                raise ValueError("outside the supported range")
+        except ValueError:
+            self._send_error_json(400, "limit must be from 1 to 200")
+            return
+        try:
+            store = get_alert_store()
+            report = {"alerts": [a.to_dict() for a in store.recent(limit=limit)], "stats": store.stats()}
+        except (OSError, sqlite3.Error):
+            self._send_error_json(503, "Local notifications are temporarily unavailable")
+            return
+        self._send_json(report)
 
     def _handle_alerts_stream(self) -> None:
+        # A bounded SSE snapshot avoids occupying the single-threaded local server.
+        # EventSource clients may reconnect for the next persisted snapshot.
         from ssc.alerts import get_alert_store
-        store = get_alert_store()
+
+        try:
+            store = get_alert_store()
+            frame = {"type": "snapshot", "unack": store.unacknowledged_count(),
+                     "alerts": [a.to_dict() for a in store.recent()]}
+        except (OSError, sqlite3.Error):
+            self._send_error_json(503, "Local notifications are temporarily unavailable")
+            return
+        payload = ("retry: 3000\ndata: " + json.dumps(frame) + "\n\n").encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "keep-alive")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
-        q, evt = store.subscribe()
-        try:
-            init_data = json.dumps({"type": "init", "unack": store.unacknowledged_count()})
-            self.wfile.write(f"data: {init_data}\n\n".encode())
-            self.wfile.flush()
-            while True:
-                evt.wait(timeout=15)
-                evt.clear()
-                while q:
-                    alert = q.popleft()
-                    data = json.dumps({"type": "alert", "alert": alert.to_dict()})
-                    self.wfile.write(f"data: {data}\n\n".encode())
-                    self.wfile.flush()
-                heartbeat = json.dumps({"type": "heartbeat"})
-                self.wfile.write(f"data: {heartbeat}\n\n".encode())
-                self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        finally:
-            store.unsubscribe(q)
+        self.wfile.write(payload)
 
     def _handle_metrics(self) -> None:
         global _db_conn, _skills_cache
@@ -326,6 +334,15 @@ class SSCRequestHandler(BaseHTTPRequestHandler):
             self._handle_scan(path[len("/api/scan/"):])
         elif path == "/api/feedback":
             self._handle_feedback()
+        elif path == "/api/alerts/ack-all":
+            from ssc.alerts import get_alert_store
+
+            try:
+                count = get_alert_store().acknowledge_all()
+            except (OSError, sqlite3.Error):
+                self._send_error_json(503, "Could not acknowledge the local notifications")
+                return
+            self._send_json({"acknowledged": count})
         else:
             self._send_error_json(405, "Method not allowed for this endpoint")
 
@@ -371,7 +388,7 @@ th{color:#8b949e;font-weight:600;font-size:0.85em;text-transform:uppercase}
 <button type="submit">Connect</button>
 <button type="button" id="refresh" disabled>Refresh</button>
 </form>
-<p>Generate a token in your own terminal with <code>ssc web --regenerate-token</code>.</p>
+<p>Generate a token in your own terminal with <code>ssc web --issue-token</code>.</p>
 </div>
 <div class="grid" id="stats"></div>
 <div class="card">
@@ -388,6 +405,13 @@ th{color:#8b949e;font-weight:600;font-size:0.85em;text-transform:uppercase}
 <h3 style="margin-bottom:12px">Quality Distribution</h3>
 <div id="quality" style="display:flex;gap:20px;font-size:1.2em"></div>
 </div>
+<div class="card">
+<h3>Local notifications</h3>
+<p id="watch-summary">Connect to see recorded watch status.</p>
+<ul id="alerts"></ul>
+<p id="alert-status" role="status"></p>
+<button type="button" id="ack-alerts" disabled>Mark all local notifications read</button>
+</div>
 </div>
 <script>
 let accessToken = "";
@@ -396,10 +420,29 @@ let loginVersion = 0;
 const byId = id => document.getElementById(id);
 const pause = () => new Promise(resolve => setTimeout(resolve, 1000));
 
+function clearDashboard(message) {
+    byId("status-bar").textContent = message;
+    ["stats", "skills", "history", "quality", "scan-status", "alerts", "alert-status"].forEach(
+        id => byId(id).replaceChildren());
+    byId("watch-summary").textContent = "Connect to see recorded watch status.";
+    byId("ack-alerts").disabled = true;
+    byId("refresh").disabled = true;
+}
+
 async function api(path, method = "GET") {
+    const session = loginVersion;
     const response = await fetch(path, {method, headers: {Authorization: "Bearer " + accessToken}});
     if (!response.ok) {
-        if (response.status === 401) throw new Error("Token not accepted. Enter your current local token.");
+        if (response.status === 401) {
+            const message = "Token not accepted. Enter your current local token.";
+            if (session === loginVersion) {
+                accessToken = "";
+                loginVersion++;
+                refreshVersion++;
+                clearDashboard(message);
+            }
+            throw new Error(message);
+        }
         throw new Error("Request failed (HTTP " + response.status + ")");
     }
     return response.json();
@@ -442,8 +485,8 @@ async function scan(skill, button) {
 async function refresh() {
     const version = ++refreshVersion;
     try {
-        const [status, catalog, history, quality] = await Promise.all([
-            api("/api/status"), api("/api/skills"), api("/api/history"), api("/api/quality"),
+        const [status, catalog, history, quality, notices] = await Promise.all([
+            api("/api/status"), api("/api/skills"), api("/api/history"), api("/api/quality"), api("/api/alerts"),
         ]);
         if (version !== refreshVersion) return;
         byId("status-bar").textContent = "Skills: " + status.skills_count
@@ -476,24 +519,45 @@ async function refresh() {
         byId("history").replaceChildren(...rows);
         byId("quality").replaceChildren(...Object.entries(quality.distribution)
             .map(([grade, count]) => textNode("span", grade + ": " + count)));
+        const watch = status.latest_watch;
+        byId("watch-summary").textContent = watch
+            ? "Last recorded watch: " + watch.state + " at " + new Date(watch.checked_at * 1000).toLocaleString()
+              + " | scanned: " + watch.scanned + ", cached: " + watch.cached
+            : "No recorded watch checks.";
+        const alerts = notices.alerts.slice(0, 10).map(alert =>
+            textNode("li", alert.message + (alert.acknowledged ? " (read)" : " (unread)")));
+        byId("alerts").replaceChildren(...(alerts.length ? alerts : [textNode("li", "No local notifications.")]));
+        byId("ack-alerts").disabled = !notices.stats.unacknowledged;
         byId("refresh").disabled = false;
     } catch (error) {
         if (version !== refreshVersion) return;
-        byId("status-bar").textContent = error.message;
-        ["stats", "skills", "history", "quality", "scan-status"].forEach(id => byId(id).replaceChildren());
-        byId("refresh").disabled = true;
+        clearDashboard(error.message);
     }
 }
 
 byId("connect").addEventListener("submit", event => {
     event.preventDefault();
     loginVersion++;
-    byId("scan-status").replaceChildren();
+    clearDashboard("Connecting…");
     accessToken = byId("token-input").value.trim();
     byId("token-input").value = "";
     refresh();
 });
 byId("refresh").addEventListener("click", refresh);
+byId("ack-alerts").addEventListener("click", async () => {
+    const session = loginVersion;
+    byId("ack-alerts").disabled = true;
+    try {
+        const response = await api("/api/alerts/ack-all", "POST");
+        if (session !== loginVersion) return;
+        byId("alert-status").textContent = "Marked read: " + response.acknowledged;
+        await refresh();
+    } catch (error) {
+        if (session !== loginVersion) return;
+        byId("ack-alerts").disabled = false;
+        byId("alert-status").textContent = error.message;
+    }
+});
 </script>
 </body>
 </html>"""
@@ -526,7 +590,7 @@ def start_web_server() -> None:
             logger.info(f"SSC Web server started: http://{host}:{port}")
             print("\nSSC Web Dashboard started")
             print(f"   URL: http://{host}:{port}/")
-            print("   Generate a local access token: ssc web --regenerate-token")
+            print("   Generate a local access token: ssc web --issue-token")
             print("   Press Ctrl+C to stop\n")
             try:
                 server.serve_forever()

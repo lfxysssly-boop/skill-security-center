@@ -234,7 +234,8 @@ def resolve_indexed_skill_dir(skills_dir: Path, skill_path: str) -> Path:
     if entry.name == "SKILL.md":
         entry = entry.parent
     directory = (root / entry).resolve()
-    if directory == root or not directory.is_relative_to(root) or not (directory / "SKILL.md").is_file():
+    marker = directory / "SKILL.md"
+    if directory == root or not directory.is_relative_to(root) or marker.is_symlink() or not marker.is_file():
         raise ValueError("Indexed skill directory or SKILL.md not available in the configured catalog")
     return directory
 
@@ -268,7 +269,9 @@ VALID_NAME_RE = re.compile(r'^[a-zA-Z0-9_-]+$')
 
 def is_valid_skill_name(name: str) -> bool:
     """检查技能名是否合法（字母、数字、连字符、下划线）."""
-    return bool(VALID_NAME_RE.match(name))
+    from pathlib import PureWindowsPath
+
+    return bool(VALID_NAME_RE.fullmatch(name)) and not PureWindowsPath(f"{name}.json").is_reserved()
 
 
 # ───────────────────── 零值保护 ─────────────────────

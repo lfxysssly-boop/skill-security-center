@@ -75,30 +75,33 @@ class AlertStore:
         self._conn.execute("CREATE TABLE IF NOT EXISTS alerts (id TEXT PRIMARY KEY, timestamp TEXT NOT NULL, level TEXT NOT NULL, category TEXT NOT NULL, message TEXT NOT NULL, skill TEXT DEFAULT '', details TEXT DEFAULT '', acknowledged INTEGER DEFAULT 0)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_time ON alerts(timestamp DESC)")
         self._conn.commit()
-        try:
-            rows = self._conn.execute("SELECT id,timestamp,level,category,message,skill,details,acknowledged FROM alerts ORDER BY timestamp DESC LIMIT ?", (self._max_memory,)).fetchall()
-            for row in reversed(rows):
-                self._recent.append(Alert(id=row[0], timestamp=row[1], level=row[2], category=row[3], message=row[4], skill=row[5], details=row[6], acknowledged=bool(row[7])))
-        except Exception:
-            pass
+    def _recent_rows(self):
+        if self._conn is None:
+            return list(self._recent)
+        rows = self._conn.execute(
+            "SELECT id,timestamp,level,category,message,skill,details,acknowledged "
+            "FROM alerts ORDER BY timestamp DESC LIMIT ?", (self._max_memory,),
+        ).fetchall()
+        return [Alert(*row[:-1], acknowledged=bool(row[-1])) for row in rows]
 
     def emit(self, level, message, category=None, skill='', details=''):
         now = datetime.now(timezone.utc)
         alert = Alert(id=uuid.uuid4().hex[:12], timestamp=now.isoformat(), level=level, category=_auto_categorize(message, category), message=message, skill=skill, details=details, acknowledged=False)
         with self._lock:
-            self._recent.append(alert)
-            if self._conn:
-                try:
-                    self._conn.execute("INSERT INTO alerts VALUES (?,?,?,?,?,?,?,0)", (alert.id, alert.timestamp, alert.level, alert.category, alert.message, alert.skill, alert.details))
-                    self._conn.commit()
-                except Exception as e:
-                    logger.warning(f"Alert DB write failed: {e}")
+            if self._conn is None:
+                self._recent.append(alert)
+            else:
+                self._conn.execute(
+                    "INSERT INTO alerts VALUES (?,?,?,?,?,?,?,0)",
+                    (alert.id, alert.timestamp, alert.level, alert.category, alert.message, alert.skill, alert.details),
+                )
+                self._conn.commit()
         self._fan_out(alert)
         return alert
 
     def recent(self, limit=50, level=None, category=None, unack_only=False):
         with self._lock:
-            alerts = list(self._recent)
+            alerts = self._recent_rows()
         if level:
             alerts = [a for a in alerts if a.level == level]
         if category:
@@ -110,45 +113,55 @@ class AlertStore:
 
     def acknowledge(self, alert_id):
         with self._lock:
-            for a in self._recent:
-                if a.id == alert_id:
-                    a.acknowledged = True
-                    break
-            if self._conn:
-                try:
-                    self._conn.execute("UPDATE alerts SET acknowledged=1 WHERE id=?", (alert_id,))
-                    self._conn.commit()
-                except Exception:
-                    pass
-        return True
+            if self._conn is not None:
+                cursor = self._conn.execute(
+                    "UPDATE alerts SET acknowledged=1 WHERE id=? AND acknowledged=0", (alert_id,),
+                )
+                self._conn.commit()
+                return cursor.rowcount != 0
+            for alert in self._recent:
+                if alert.id == alert_id and not alert.acknowledged:
+                    alert.acknowledged = True
+                    return True
+            return False
 
     def acknowledge_all(self):
-        count = 0
         with self._lock:
-            for a in self._recent:
-                if not a.acknowledged:
-                    a.acknowledged = True
+            if self._conn is not None:
+                cursor = self._conn.execute("UPDATE alerts SET acknowledged=1 WHERE acknowledged=0")
+                self._conn.commit()
+                return cursor.rowcount
+            count = 0
+            for alert in self._recent:
+                if not alert.acknowledged:
+                    alert.acknowledged = True
                     count += 1
-            if self._conn:
-                try:
-                    self._conn.execute("UPDATE alerts SET acknowledged=1 WHERE acknowledged=0")
-                    self._conn.commit()
-                except Exception:
-                    pass
-        return count
+            return count
 
     def unacknowledged_count(self):
-        with self._lock:
-            return sum(1 for a in self._recent if not a.acknowledged)
+        return self.stats()["unacknowledged"]
 
     def stats(self):
         with self._lock:
-            alerts = list(self._recent)
-        bl, bc = {}, {}
-        for a in alerts:
-            bl[a.level] = bl.get(a.level, 0) + 1
-            bc[a.category] = bc.get(a.category, 0) + 1
-        return {"total": len(alerts), "unacknowledged": sum(1 for a in alerts if not a.acknowledged), "by_level": bl, "by_category": bc}
+            if self._conn is not None:
+                total, pending = self._conn.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(acknowledged=0), 0) FROM alerts"
+                ).fetchone()
+                return {
+                    "total": total,
+                    "unacknowledged": pending,
+                    "by_level": dict(self._conn.execute("SELECT level, COUNT(*) FROM alerts GROUP BY level")),
+                    "by_category": dict(self._conn.execute("SELECT category, COUNT(*) FROM alerts GROUP BY category")),
+                }
+            alerts = self._recent_rows()
+        levels, categories = {}, {}
+        for alert in alerts:
+            levels[alert.level] = levels.get(alert.level, 0) + 1
+            categories[alert.category] = categories.get(alert.category, 0) + 1
+        return {
+            "total": len(alerts), "unacknowledged": sum(not a.acknowledged for a in alerts),
+            "by_level": levels, "by_category": categories,
+        }
 
     def subscribe(self):
         q = deque(maxlen=50)
@@ -181,6 +194,10 @@ def get_alert_store(db_path=None):
     with _init_lock:
         if _alert_store is not None:
             return _alert_store
+        if db_path is None:
+            from ssc.config import get_config
+
+            db_path = get_config().data_dir / "alerts.db"
         _alert_store = AlertStore(db_path=db_path)
         return _alert_store
 

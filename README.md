@@ -13,13 +13,15 @@
 
 **自包含** — 安全扫描引擎内嵌，不依赖任何外部技能或脚本，`git clone` 即可运行
 
-**零依赖** — 核心静态扫描不依赖非标准库。SSC 读取现有技能索引，不自动发现、安装或执行技能。
+**零依赖** — 核心静态扫描不依赖非标准库。可明确登记已有本机目录或读取现有索引；不会自动安装或执行技能。
 
 ---
 
 ## 🚀 本机起步
 
-先看[本机使用与验收示例](docs/LOCAL_WORKFLOW.md)：它从一个可复制的 `SKILL.md`、无害 Python 文件和 `.index.json` 开始，走完单扫、批扫、路由、质量报告和仪表盘。已有宿主提供同格式索引时可直接读取；SSC 没有自动导入/扫描任意目录的步骤。
+先看[本机使用与验收示例](docs/LOCAL_WORKFLOW.md)。用 `ssc catalog add NAME PATH` 明确登记已有本机目录；也可用兼容的宿主索引。登记不代表扫描或受信。
+
+扫完并人工复核后，才用 `ssc identity issue NAME --reviewed` 记录本机快照，再用 `ssc verify NAME` 验证。`ssc watch --once --json` 可以单轮复查；`ssc status --json` 显示已记录的结果，通知与确认状态在本机持久化。
 
 默认扫描对支持的代码和配置运行 **26 条**正则规则及反混淆预处理。运行 `ssc scan --layers` 查看组件状态，查看每次扫描的 `layers_used` 确认实际参与。可选 Bandit 和 Tree-sitter 在匹配的文件类型上执行静态分析。源码中的其他增强组件不一定由这一入口调用。
 
@@ -29,7 +31,7 @@ python -m pip check
 python -I scripts/check_optional.py
 ```
 
-这是可选依赖可用性检查，不证明所有增强组件已参与扫描。Linux 还需系统库 `libmagic`；Windows 使用相匹配的 libmagic 安装方式。Tree-sitter 版本搭配见依赖清单。
+可选检查会用已安装的 SSC 静态读几种普通源码，核对每层真实读取文件数；不验证恶意样本识别或隔离。Linux 还需系统库 `libmagic`；Windows 使用相匹配的 libmagic 安装方式。Tree-sitter 版本搭配见依赖清单。
 
 ---
 
@@ -53,7 +55,7 @@ docker compose build
 docker compose up -d --wait
 curl -fsS http://127.0.0.1:18861/health
 docker compose logs --tail 20 ssc
-docker compose exec ssc ssc web --regenerate-token
+docker compose exec ssc ssc web --issue-token
 
 # 增强版是独立 CLI 镜像，默认显示帮助，不启动 Web 服务
 docker build -f Dockerfile.full -t ssc:full .
@@ -87,7 +89,7 @@ python -m pytest tests/test_cli_entry.py tests/test_models.py tests/test_router.
 ## 使用边界
 
 - `/health` 只用于探活。`ssc doctor` 验证本地环境，不扫描目录。
-- 登录仪表盘：同一数据目录执行 `ssc web --regenerate-token`、`ssc web`，打开本机首页后粘贴 Token。API 仍兼容旧的查询参数认证；新界面只发请求头，不把 Token 放入页面或网页地址。
+- 登录仪表盘：同一数据目录执行 `ssc web --issue-token`、`ssc web`，打开本机首页后粘贴 Token。新发放不自动吊销旧 Token。API 仍兼容旧的查询参数认证；新界面只发请求头，不把 Token 放入页面或网页地址。
 - 扫描没有发现不等于可信，不要将结果当作运行未知技能的授权。生产部署、外部 Agent、可疑样本及各沙箱隔离边界需单独评估。
 
 ---
@@ -122,7 +124,7 @@ ssc scan --skill example-skill
 ssc web --port 18861
 
 # 启动守护进程
-ssc watch --interval 30
+ssc watch --once --json  # 单次；--interval 30 前台运行
 
 # 本地环境自检（需配置技能索引）
 ssc doctor

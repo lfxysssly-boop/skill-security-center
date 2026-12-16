@@ -13,7 +13,7 @@ import re
 from pathlib import Path
 
 from ssc.models import SkillMeta, QualityGrade, QualityScore
-from ssc.utils import get_logger
+from ssc.utils import get_logger, resolve_indexed_skill_dir
 
 logger = get_logger("quality")
 
@@ -110,15 +110,12 @@ def evaluate_skill(skills_dir: Path, skill: SkillMeta) -> QualityScore:
     desc_score, _ = score_description(skill.description)
     usage_score = score_usage_data(skill.use_count, skill.view_count, skill.patch_count)
 
-    # 尝试读取 SKILL.md 评估结构
-    skill_md = skills_dir / skill.path
     struct_score = 0
-    if skill_md.exists():
-        try:
-            text = skill_md.read_text("utf-8", errors="replace")
-            struct_score = score_structure_from_text(text)
-        except (OSError, PermissionError):
-            pass
+    try:
+        skill_md = resolve_indexed_skill_dir(skills_dir, skill.path) / "SKILL.md"
+        struct_score = score_structure_from_text(skill_md.read_text("utf-8", errors="replace"))
+    except (OSError, RuntimeError, ValueError):
+        pass
 
     return QualityScore(
         description=desc_score,

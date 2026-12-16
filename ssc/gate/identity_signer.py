@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import secrets
 import struct
 import time
@@ -174,45 +173,47 @@ def _deserialize_signature(sig_hex: str) -> tuple[int, int]:
 class IdentitySigner:
     """身份证签名/验签管理器."""
 
-    def __init__(self, keys_dir: Path | None = None) -> None:
-        """初始化签名器，自动加载或生成密钥对."""
+    def __init__(self, keys_dir: Path | None = None, *, create: bool = True) -> None:
+        """Load an existing pair or explicitly initialize a new local signer."""
         from ssc.config import get_config
-        cfg = get_config()
-        self._keys_dir = keys_dir or (cfg.data_dir / "keys")
-        self._keys_dir.mkdir(parents=True, exist_ok=True)
+        from ssc.local_files import lock_record
 
+        self._keys_dir = keys_dir if keys_dir is not None else get_config().data_dir / "keys"
+        if self._keys_dir.is_symlink():
+            raise ValueError("密钥目录不得是链接")
         self._private_key_path = self._keys_dir / "ecdsa_private.key"
         self._public_key_path = self._keys_dir / "ecdsa_public.key"
-
         self._private_key: int | None = None
         self._public_key: tuple[int, int] | None = None
+        if create:
+            self._keys_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with lock_record(self._private_key_path):
+                self._load_keys(create=True)
+        else:
+            self._load_keys(create=False)
 
-        self._load_or_generate_keys()
+    def _load_keys(self, *, create: bool) -> None:
+        private, public = self._private_key_path, self._public_key_path
+        if private.is_symlink() or public.is_symlink():
+            raise ValueError("签发密钥文件不得是链接")
+        if private.exists() or public.exists():
+            if not private.is_file() or not public.is_file():
+                raise ValueError("本机签发密钥不完整，请恢复原有密钥；不会自动重置")
+            private_key = int(private.read_text(encoding="ascii").strip(), 16)
+            public_key = _deserialize_public_key(public.read_text(encoding="ascii").strip())
+            if not 1 <= private_key < _P256_N or _point_mul(private_key, _G) != public_key:
+                raise ValueError("签发密钥不匹配，请恢复原有密钥")
+            self._private_key, self._public_key = private_key, public_key
+            return
+        if not create:
+            raise ValueError("本机签发私钥不存在")
 
-    def _load_or_generate_keys(self) -> None:
-        """加载或生成密钥对."""
-        if self._private_key_path.exists() and self._public_key_path.exists():
-            try:
-                priv_hex = self._private_key_path.read_text().strip()
-                pub_hex = self._public_key_path.read_text().strip()
-                self._private_key = int(priv_hex, 16)
-                self._public_key = _deserialize_public_key(pub_hex)
-                logger.info("ECDSA 密钥对已加载")
-                return
-            except (ValueError, OSError) as e:
-                logger.warning(f"密钥加载失败，重新生成: {e}")
+        from ssc.local_files import write_bytes
 
-        # 生成新密钥对
         self._private_key, self._public_key = _generate_keypair()
-
-        # 保存私钥（权限 600）
-        self._private_key_path.write_text(format(self._private_key, "064x"))
-        os.chmod(str(self._private_key_path), 0o600)
-
-        # 保存公钥
-        self._public_key_path.write_text(_serialize_public_key(self._public_key))
-
-        logger.info("ECDSA 密钥对已生成并保存")
+        write_bytes(private, format(self._private_key, "064x").encode("ascii"), replace=False)
+        write_bytes(public, _serialize_public_key(self._public_key).encode("ascii"), replace=False)
+        logger.info("已初始化本机签发密钥对")
 
     def sign_card(self, card: dict[str, Any]) -> dict[str, Any]:
         """对身份证签名，返回带 signature 字段的新身份证."""

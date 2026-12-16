@@ -315,3 +315,251 @@ def test_web_dashboard_and_scan_history_from_cli_and_web(catalog):
     with catalog.web() as request:
         history = json.loads(request("/api/history")[1])["history"]
         assert {r["skill_name"] for r in history} == {"reading-notes", "garden-notes"}
+
+
+def test_register_existing_directory_on_a_fresh_install(tmp_path):
+    app = LocalSSC(tmp_path)
+    folder = app.skills / "collection" / "paper-template"
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text("# Paper notes\n", encoding="utf-8")
+    (folder / "helper.py").write_text("section = 'summary'\n", encoding="utf-8")
+
+    app.run(
+        "catalog",
+        "add",
+        "paper-notes",
+        "collection/paper-template",
+        "--description",
+        "Summarize papers",
+        "--tag",
+        "papers",
+        console=True,
+    )
+    listing = json.loads(app.run("catalog", "list", "--json"))
+    assert listing["skills"][0]["path"] == "collection/paper-template/SKILL.md"
+    assert listing["skills"][0]["description"] == "Summarize papers"
+    assert listing["skills"][0]["tags"] == ["papers"]
+    assert not (app.data / "ssc.db").exists()
+    assert not (app.data / "keys").exists()
+    report = json.loads(app.run("scan", "--skill", "paper-notes", "--json"))
+    assert report["status"] == "passed" and report["files_scanned"] == 1
+
+
+def test_catalog_add_preserves_existing_index_and_refuses_duplicate(catalog):
+    path = catalog.skills / ".index.json"
+    previous = json.loads(path.read_text(encoding="utf-8"))
+    previous["index_owner"] = "sample-importer"
+    previous["skills"][0]["extra_metadata"] = {"language": "example"}
+    path.write_text(json.dumps(previous), encoding="utf-8")
+    archive = catalog.skills / "archive"
+    archive.mkdir()
+    (archive / "SKILL.md").write_text("# Example archive\n", encoding="utf-8")
+
+    catalog.run("catalog", "add", "archived-notes", "archive")
+    current = json.loads(path.read_text(encoding="utf-8"))
+    assert current["index_owner"] == previous["index_owner"]
+    assert current["skills"][:2] == previous["skills"]
+    original = path.read_bytes()
+    catalog.run("catalog", "add", "READING-NOTES", "archive", expected=1)
+    catalog.run("catalog", "add", "unfinished-notes", "absent", expected=1)
+    assert path.read_bytes() == original
+
+
+def test_local_identity_requires_manual_review_and_a_covered_scan(catalog):
+    catalog.run("identity", "issue", "reading-notes", expected=1)
+    assert not (catalog.data / "keys").exists()
+    folder = catalog.skills / "collection" / "garden-v1"
+    (folder / "helper.py").unlink()
+    (folder / "settings.toml").unlink()
+    catalog.run("identity", "issue", "garden-notes", "--reviewed", expected=1)
+    assert not (catalog.data / "keys").exists()
+    assert not (catalog.data / "registry" / "garden-notes.json").exists()
+
+    catalog.run("identity", "issue", "reading-notes", "--reviewed")
+    card = catalog.data / "registry" / "reading-notes.json"
+    public = catalog.data / "keys" / "ecdsa_public.key"
+    private = catalog.data / "keys" / "ecdsa_private.key"
+    assert public.is_file() and private.is_file()
+    if os.name != "nt":
+        assert private.stat().st_mode & 0o077 == 0
+    before = card.read_bytes()
+    assert "签名有效" in catalog.run("verify", "reading-notes")
+    catalog.run("identity", "issue", "reading-notes", "--reviewed", expected=1, console=True)
+    assert before == card.read_bytes()
+
+    # A routine file rename is a different snapshot even when bytes are unchanged.
+    folder = catalog.skills / "collection" / "reading-v1"
+    (folder / "helper.py").rename(folder / "helper_notes.py")
+    catalog.run("verify", "reading-notes", expected=1)
+    keys_before = public.read_bytes(), private.read_bytes()
+    catalog.run("identity", "issue", "reading-notes", "--reviewed", "--replace")
+    assert before != card.read_bytes()
+    assert (public.read_bytes(), private.read_bytes()) == keys_before
+    assert "签名有效" in catalog.run("verify", "reading-notes", console=True)
+
+
+def test_identity_does_not_reset_an_incomplete_existing_keypair(catalog):
+    keys = catalog.data / "keys"
+    keys.mkdir(parents=True)
+    existing = keys / "ecdsa_public.key"
+    existing.write_text("existing-key-record\n", encoding="ascii")
+    catalog.run("identity", "issue", "reading-notes", "--reviewed", expected=1)
+    assert existing.read_text(encoding="ascii") == "existing-key-record\n"
+    assert not (keys / "ecdsa_private.key").exists()
+    assert not (catalog.data / "registry" / "reading-notes.json").exists()
+
+
+def test_whitelist_is_read_only_when_listing_and_never_changes_scan(catalog):
+    assert "无白名单" in catalog.run("whitelist", "list", "reading-notes")
+    assert not (catalog.data / "keys").exists()
+    catalog.run("identity", "issue", "reading-notes", "--reviewed")
+    initial = json.loads(catalog.run("scan", "--skill", "reading-notes", "--json"))
+    catalog.run("whitelist", "add", "reading-notes", "--rule", "review-note")
+    assert "review-note" in catalog.run("whitelist", "list", "reading-notes")
+    result = json.loads(catalog.run("scan", "--skill", "reading-notes", "--json", "--force"))
+    for field in ("status", "total_issues", "files_scanned", "layers_used"):
+        assert result[field] == initial[field]
+    assert "签名有效" in catalog.run("verify", "reading-notes")
+    catalog.run("whitelist", "remove", "reading-notes", "--rule", "review-note")
+    assert "无白名单" in catalog.run("whitelist", "list", "reading-notes")
+
+
+def test_watch_distinguishes_missing_empty_and_cached_cycles(tmp_path):
+    app = LocalSSC(tmp_path)
+    missing = json.loads(app.run("watch", "--once", "--json", expected=1))
+    assert missing["state"] == "missing" and missing["scanned"] == 0
+    app.index([])
+    empty = json.loads(app.run("watch", "--once", "--json", expected=1))
+    assert empty["state"] == "empty" and empty["scanned"] == 0
+    report = json.loads(app.run("status", "--json"))
+    assert report["catalog_state"] == "empty" and report["latest_watch"]["state"] == "empty"
+
+
+def test_watch_records_changed_skills_but_never_counts_cache_as_fresh(catalog):
+    first = json.loads(catalog.run("watch", "--once", "--json", console=True))
+    assert (first["state"], first["scanned"], first["cached"]) == ("completed", 2, 0)
+    second = json.loads(catalog.run("watch", "--once", "--json"))
+    assert (second["state"], second["scanned"], second["cached"]) == ("unchanged", 0, 2)
+
+    (catalog.skills / "collection" / "garden-v1" / "settings.toml").write_text(
+        'label = "revised garden notes"\n', encoding="utf-8"
+    )
+    third = json.loads(catalog.run("watch", "--once", "--json"))
+    assert (third["state"], third["scanned"], third["cached"]) == ("completed", 1, 1)
+    report = json.loads(catalog.run("status", "--json"))
+    assert report["latest_watch"] == third
+    assert report["scan_history"] == 3
+
+
+def test_watch_issue_survives_restart_and_can_be_acknowledged(catalog):
+    with catalog.web() as request:
+        assert json.loads(request("/api/alerts")[1])["alerts"] == []
+        catalog.index([{"name": "moved-notes", "category": "notes", "path": "absent/SKILL.md"}])
+        problem = json.loads(catalog.run("watch", "--once", "--json", expected=1))
+        assert problem["state"] == "incomplete" and problem["errors"] == 1
+        assert problem["scanned"] == 0
+        response = json.loads(request("/api/alerts")[1])
+        assert response["stats"]["unacknowledged"] == 1 and len(response["alerts"]) == 1
+        assert "incomplete" in response["alerts"][0]["message"].lower()
+        content_type, body = request("/api/alerts/stream")
+        assert content_type == "text/event-stream"
+        snapshot = json.loads(next(line[6:] for line in body.splitlines() if line.startswith("data: ")))
+        assert snapshot["type"] == "snapshot" and snapshot["unack"] == 1
+        with pytest.raises(HTTPError) as rejected:
+            request("/api/alerts/ack-all")
+        with rejected.value as response:
+            assert response.code == 405
+        assert json.loads(request("/api/alerts/ack-all", method="POST")[1])["acknowledged"] == 1
+    with catalog.web() as request:
+        response = json.loads(request("/api/alerts")[1])
+        assert response["stats"]["total"] == 1 and response["stats"]["unacknowledged"] == 0
+        assert response["alerts"][0]["acknowledged"] is True
+        assert json.loads(request("/api/status")[1])["latest_watch"]["state"] == "incomplete"
+
+
+def test_layer_listing_distinguishes_availability_from_active_scan_path(catalog):
+    layers = {layer["name"]: layer for layer in json.loads(catalog.run("scan", "--layers", "--json"))}
+    assert layers["regex"]["available"] and layers["regex"]["integrated"]
+    assert layers["bandit"]["integrated"] and layers["tree_sitter"]["integrated"]
+    assert not layers["codet5"]["integrated"]
+    assert not layers["binary"]["integrated"] and not layers["supply_chain"]["integrated"]
+
+
+def test_issue_multiple_web_tokens_and_explicit_revocation(catalog):
+    pattern = r"^🔑 新 Token: ([A-Za-z0-9_-]+)$"
+    first = re.search(pattern, catalog.run("web", "--issue-token"), re.MULTILINE).group(1)
+    second = re.search(pattern, catalog.run("web", "--regenerate-token"), re.MULTILINE).group(1)
+    assert first != second
+    listing = catalog.run("web", "--list-tokens")
+    assert "2 个" in listing and first not in listing and second not in listing
+    catalog.run("web", "--revoke-token", first)
+    assert "1 个" in catalog.run("web", "--list-tokens")
+    catalog.run("web", "--revoke-all")
+    assert "无 Token" in catalog.run("web", "--list-tokens")
+
+
+def test_bandit_adapter_preserves_documented_issue_fields(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ssc.gate import bandit_scanner
+
+    source = tmp_path / "notes.py"
+    source.write_text("label = 'ordinary notes'\n", encoding="utf-8")
+
+    class PlaceholderIssue:
+        def as_dict(self, *, with_code):
+            assert with_code is False
+            return {
+                "filename": str(source),
+                "line_number": 1,
+                "test_id": "B000",
+                "test_name": "example_review_message",
+                "issue_severity": "LOW",
+                "issue_confidence": "HIGH",
+                "issue_text": "Synthetic metadata only",
+            }
+
+    class PublicManager:
+        def __init__(self, config, agg_type):
+            assert agg_type == "file"
+
+        def discover_files(self, paths, recursive):
+            assert paths == [str(source)]
+
+        def run_tests(self):
+            pass
+
+        def get_skipped(self):
+            return []
+
+        def get_issue_list(self):
+            return [PlaceholderIssue()]
+
+    monkeypatch.setattr(bandit_scanner, "BANDIT_AVAILABLE", True)
+    monkeypatch.setattr(bandit_scanner, "bandit_manager", SimpleNamespace(BanditManager=PublicManager), raising=False)
+    monkeypatch.setattr(bandit_scanner, "bandit_config", SimpleNamespace(BanditConfig=object), raising=False)
+    report = bandit_scanner.scan_with_bandit(tmp_path)
+    assert report["files_scanned"] == 1 and report["errors"] == []
+    assert [(r["file"], r["line"], r["rule"], r["description"]) for r in report["findings"]] == [
+        ("notes.py", 1, "B000", "Synthetic metadata only")
+    ]
+    assert report["low"] == 1 and report["high"] == 0
+
+    monkeypatch.setattr(PublicManager, "get_skipped", lambda _self: [(str(source), "synthetic unreadable file")])
+    incomplete = bandit_scanner.scan_with_bandit(tmp_path)
+    assert incomplete["files_scanned"] == 0 and len(incomplete["errors"]) == 1
+
+
+def test_optional_layers_only_count_processed_files(tmp_path, monkeypatch):
+    from ssc.gate import security_scan
+
+    (tmp_path / "notes.toml").write_text('label = "ordinary notes"\n', encoding="utf-8")
+
+    def no_files(_root):
+        return {"available": True, "files_scanned": 0, "findings": [], "errors": []}
+
+    monkeypatch.setattr(security_scan, "_get_bandit", lambda: no_files)
+    monkeypatch.setattr(security_scan, "_get_tree_sitter", lambda: no_files)
+    report = security_scan.scan_skill_dir(tmp_path)
+    assert report["layers_used"] == ["regex"]
+    assert report["layer_files"] == {"regex": 1} and report["layer_errors"] == {}

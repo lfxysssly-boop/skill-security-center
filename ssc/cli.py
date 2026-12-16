@@ -256,88 +256,54 @@ def cmd_quality(args: argparse.Namespace) -> int:
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
-    """Verify that the indexed skill matches an existing locally trusted identity."""
-    from ssc.gate.identity_signer import IdentitySigner
-    from ssc.loader import find_skill_by_name, load_index
-    from ssc.utils import hash_skill_dir, is_valid_skill_name, resolve_indexed_skill_dir
+    from ssc.local_identity import cmd_verify as verify
 
-    if not is_valid_skill_name(args.name):
-        print(f"❌ 非法技能名: {args.name}")
-        return 1
-    cfg = get_config()
-    try:
-        skill = find_skill_by_name(load_index(), args.name)
-        if not skill:
-            print(f"❌ Skill 不存在: {args.name}")
-            return 1
-        directory = resolve_indexed_skill_dir(cfg.skills_dir, skill.path)
-        id_file = cfg.data_dir / "registry" / f"{args.name}.json"
-        if not id_file.is_file():
-            print(f"⚠️  无身份证: {args.name}")
-            return 1
-        card = json.loads(id_file.read_text(encoding="utf-8"))
-        if not isinstance(card, dict) or card.get("name") != args.name:
-            print("❌ 身份证与索引技能名称不一致")
-            return 1
-        current_hash = hash_skill_dir(directory, cfg.hash_algo)
-        if current_hash != card.get("hash"):
-            print(f"❌ {args.name}: 哈希不一致")
-            return 1
-        trusted_file = cfg.data_dir / "keys" / "ecdsa_public.key"
-        if not trusted_file.is_file():
-            print("❌ 缺少本地可信公钥")
-            return 1
-        key = trusted_file.read_text(encoding="ascii").strip()
-        sig_valid, sig_reason = IdentitySigner.verify_card(card, trusted_public_key=key)
-        if not sig_valid:
-            print(f"❌ 签名无效: {sig_reason}")
-            return 1
-    except (OSError, RuntimeError, ValueError) as exc:
-        print(f"❌ 无法验证技能身份证: {exc}")
-        return 1
-
-    print(f"✅ {args.name}: 哈希一致，签名有效")
-    return 0
+    return verify(args)
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    """系统状态子命令."""
-    from ssc.loader import load_index, init_db
-    from ssc.scanner import EmbeddedProvider
+    """List configured catalog and persisted activity; no scan or trust decisions."""
+    import ssc
+    from ssc.watch import catalog_state
 
     cfg = get_config()
-    skills = load_index()
-    provider = EmbeddedProvider(timeout=30)
+    state, skills, detail = catalog_state(cfg)
+    report = {
+        "version": ssc.__version__,
+        "catalog_state": state,
+        "catalog_detail": detail,
+        "skills_count": len(skills),
+        "scan_cache": 0,
+        "scan_history": 0,
+        "latest_watch": None,
+    }
+    try:
+        if cfg.db_path.is_file():
+            from ssc.loader import get_watch_report
+            from ssc.router import get_feedback_stats
 
-    print("🎀 SSC 系统状态")
-    print("=" * 60)
-    print(f"Skills: {len(skills)}")
-    print(f"使用中: {sum(1 for s in skills if s.use_count > 0)}")
-    print(f"数据库: {cfg.db_path} ({'存在' if cfg.db_path.exists() else '不存在'})")
-    print(f"索引:   {cfg.index_path} ({'存在' if cfg.index_path.exists() else '不存在'})")
-    print(f"Security Gate: {'✅ 可用' if provider.is_available() else '❌ 不可用'}")
-    print(f"版本: {provider.version()[:50]}")
+            with closing(sqlite3.connect(cfg.db_path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+                tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                for table in ("scan_cache", "scan_history"):
+                    if table in tables:
+                        report[table] = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                report["latest_watch"] = get_watch_report(conn)
+                report["feedback"] = get_feedback_stats(conn)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        report["data_error"] = str(exc)
 
-    # DB 统计
-    if cfg.db_path.exists():
-        conn = init_db()
-        cache_count = conn.execute("SELECT COUNT(*) FROM scan_cache").fetchone()[0]
-        history_count = conn.execute("SELECT COUNT(*) FROM scan_history").fetchone()[0]
-        print(f"扫描缓存: {cache_count} 条")
-        print(f"扫描历史: {history_count} 条")
-
-        # 反馈统计
-        from ssc.router import get_feedback_stats
-        fb = get_feedback_stats(conn)
-        if fb["total"] > 0:
-            print(f"\n📊 反馈统计 (近30天)")
-            print(f"   总反馈: {fb['total']} (relevant={fb['relevant']}, irrelevant={fb['irrelevant']})")
-            if fb["top_relevant"]:
-                print(f"   Top Relevant: {', '.join(f'{n}({c})' for n, c in fb['top_relevant'][:3])}")
-            if fb["controversial"]:
-                print(f"   高争议: {', '.join(f'{n}({r}/{i})' for n, r, i in fb['controversial'][:3])}")
-
-    return 0
+    if args.json_output:
+        print(json.dumps(report, ensure_ascii=False))
+    else:
+        print(f"SSC {ssc.__version__}")
+        print(f"Skills: {len(skills)}")
+        print(f"索引: {state}（{detail}）")
+        print(f"扫描缓存: {report['scan_cache']} 条")
+        print(f"扫描历史: {report['scan_history']} 条")
+        print(f"最近 watch: {report['latest_watch']['state'] if report['latest_watch'] else '尚未运行'}")
+        if "data_error" in report:
+            print(f"无法读取历史：{report['data_error']}")
+    return int(state in {"missing", "invalid"} or "data_error" in report)
 
 
 def _can_import(module_name: str, timeout: int = 10) -> bool:
@@ -367,7 +333,7 @@ def check_scanning_capabilities() -> tuple[list[dict], int, int]:
         ("Tree-sitter", "tree_sitter_languages", "pip install tree_sitter==0.21.3 tree_sitter_languages==1.10.2"),
         ("YARA 规则", "yara", "pip install yara-python>=4.3.0"),
         ("二进制检测", "magic", "pip install python-magic>=0.4.27"),
-        ("WASM 沙箱", "wasmtime", "pip install wasmtime>=14.0"),
+        ("wasmtime 安装状态（不验证隔离）", "wasmtime", "pip install wasmtime>=14.0"),
     ]
     for name, module, suggestion in optional_modules:
         if _can_import(module):
@@ -387,15 +353,15 @@ def check_scanning_capabilities() -> tuple[list[dict], int, int]:
         else:
             results.append({"name": name, "available": False, "suggestion": suggestion})
 
-    # CodeT5（检测 torch，超时 15 秒）
-    if _can_import("torch", timeout=15):
-        results.append({"name": "CodeT5 语义分析", "available": True, "suggestion": None})
-    else:
-        results.append({
-            "name": "CodeT5 语义分析",
-            "available": False,
-            "suggestion": "pip install torch>=2.0 transformers>=4.30（约 500MB）",
-        })
+    # Check this optional component without importing or downloading a model.
+    from importlib.util import find_spec
+
+    model_files = (get_config().data_dir / "models" / "all-MiniLM-L6-v2").is_dir()
+    results.append({
+        "name": "MiniLM 本地依赖与目录（不加载模型）",
+        "available": model_files and find_spec("sentence_transformers") is not None,
+        "suggestion": None,
+    })
 
     available_count = sum(1 for r in results if r["available"])
     return results, available_count, len(results)
@@ -494,92 +460,22 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     checks.append(("数据目录可写", data_writable, str(cfg.data_dir)))
     ok_count += data_writable
 
-    # 8. 身份证新鲜度检查
-    from ssc.loader import find_skill_by_name
-    from ssc.utils import hash_skill_dir, resolve_indexed_skill_dir
+    from ssc.local_identity import verify_identity
 
-    registry_dir = cfg.data_dir / "registry"
-    stale_skills = []
-    total_registered = 0
-    if registry_dir.is_dir():
-        for card_file in sorted(registry_dir.glob("*.json")):
-            try:
-                card = json.loads(card_file.read_text(encoding="utf-8"))
-                skill_name = card.get("name", "")
-                stored_hash = card.get("hash", "")
-                if not skill_name or not stored_hash:
-                    continue
-                total_registered += 1
-                skill = find_skill_by_name(index_skills, skill_name)
-                if not skill:
-                    stale_skills.append(f"{skill_name} (不在索引)")
-                    continue
-                try:
-                    skill_dir = resolve_indexed_skill_dir(cfg.skills_dir, skill.path)
-                except (OSError, RuntimeError, ValueError):
-                    stale_skills.append(f"{skill_name} (目录不存在)")
-                    continue
-                current_hash = hash_skill_dir(skill_dir)
-                if current_hash != stored_hash:
-                    stale_skills.append(skill_name)
-            except Exception:
-                continue
-    id_fresh = len(stale_skills) == 0
-    if total_registered == 0:
-        id_detail = "无注册身份证"
-    elif id_fresh:
-        id_detail = f"{total_registered}/{total_registered} 一致"
-    else:
-        id_detail = f"{len(stale_skills)} 个过期: {', '.join(stale_skills[:5])}"
-    checks.append(("身份证新鲜度", id_fresh, id_detail))
-    ok_count += id_fresh
-
-    # 9. 身份证签名验证（P0-1）
-    from ssc.gate.identity_signer import IdentitySigner
-    trusted_file = cfg.data_dir / "keys" / "ecdsa_public.key"
-    try:
-        trusted_key = trusted_file.read_text(encoding="ascii").strip()
-    except (OSError, ValueError):
-        trusted_key = ""
-    invalid_signatures = []
-    total_signed = 0
-    if registry_dir.is_dir():
-        for card_file in sorted(registry_dir.glob("*.json")):
-            try:
-                card = json.loads(card_file.read_text(encoding="utf-8"))
-                if "signature" not in card:
-                    continue
-                total_signed += 1
-                is_valid, _ = IdentitySigner.verify_card(card, trusted_public_key=trusted_key)
-                if not is_valid:
-                    invalid_signatures.append(card.get("name", card_file.stem))
-            except Exception:
-                continue
-    sig_ok = len(invalid_signatures) == 0
-    if total_signed == 0:
-        sig_detail = "无签名身份证"
-    elif sig_ok:
-        sig_detail = f"{total_signed}/{total_signed} 签名有效"
-    else:
-        sig_detail = f"🔴 {len(invalid_signatures)} 个签名无效: {', '.join(invalid_signatures[:5])}"
-    checks.append(("身份证签名", sig_ok, sig_detail))
-    ok_count += sig_ok
-
-    # 10. 沙箱状态检查（P1-1）
-    from ssc.gate.sandbox import get_sandbox_status
-    sandbox_info = get_sandbox_status()
-    sandbox_mode = sandbox_info.get("mode", "unknown")
-    sandbox_desc = sandbox_info.get("description", "")
-    sandbox_limitations = sandbox_info.get("limitations", [])
-    sandbox_ok = sandbox_mode in ("wasmtime", "process")
-    if sandbox_ok:
-        sandbox_detail = f"{sandbox_mode} — {sandbox_desc}"
-        if sandbox_limitations:
-            sandbox_detail += f" (限制: {', '.join(sandbox_limitations)})"
-    else:
-        sandbox_detail = f"🔴 沙箱不可用: {sandbox_info.get('error', '未知错误')}"
-    checks.append(("沙箱执行环境", sandbox_ok, sandbox_detail))
-    ok_count += sandbox_ok
+    card_files = sorted((cfg.data_dir / "registry").glob("*.json"))
+    card_errors = []
+    for card_file in card_files:
+        try:
+            verify_identity(cfg, card_file.stem)
+        except (OSError, RuntimeError, ValueError) as exc:
+            card_errors.append(f"{card_file.stem}: {exc}")
+    cards_ok = not card_errors
+    cards_detail = ("；".join(card_errors[:3]) if card_errors
+                    else f"{len(card_files)} 张本机卡通过验证" if card_files else "无注册身份证")
+    checks.append(("本机身份证", cards_ok, cards_detail))
+    ok_count += cards_ok
+    checks.append(("扫描执行方式", True, "本机静态读取，不运行技能；未验证沙箱隔离"))
+    ok_count += 1
 
     # 输出
     print("🏥 SSC Doctor — 环境自检")
@@ -618,15 +514,17 @@ def cmd_web(args: argparse.Namespace) -> int:
 
     # Token 管理命令
     if args.regenerate_token:
-        conn = init_db()
-        token = generate_token(conn, "manual-regenerate")
+        with closing(init_db()) as conn:
+            token = generate_token(conn, "manual-issue")
         print(f"🔑 新 Token: {token}")
+        print("旧 Token 仍有效，除非单独吊销。")
         print(f"   在本机 SSC Dashboard 粘贴此 Token（http://{cfg.web_host}:{cfg.web_port}/）")
         return 0
 
     if args.revoke_token:
-        conn = init_db()
-        if revoke_token(conn, args.revoke_token):
+        with closing(init_db()) as conn:
+            revoked = revoke_token(conn, args.revoke_token)
+        if revoked:
             print(f"✅ Token 已吊销: {args.revoke_token[:8]}...")
         else:
             print(f"❌ Token 未找到: {args.revoke_token[:8]}...")
@@ -634,14 +532,14 @@ def cmd_web(args: argparse.Namespace) -> int:
         return 0
 
     if args.revoke_all:
-        conn = init_db()
-        count = revoke_all_tokens(conn)
+        with closing(init_db()) as conn:
+            count = revoke_all_tokens(conn)
         print(f"✅ 已吊销所有 Token ({count} 个)")
         return 0
 
     if args.list_tokens:
-        conn = init_db()
-        tokens = list_tokens(conn)
+        with closing(init_db()) as conn:
+            tokens = list_tokens(conn)
         if not tokens:
             print("📭 无 Token")
         else:
@@ -693,130 +591,16 @@ def _run_watch_cycle(cfg, conn, provider):
     return results
 
 
-def cmd_whitelist(args) -> int:
-    """白名单管理子命令."""
-    from ssc.gate.identity_signer import IdentitySigner
+def cmd_whitelist(args: argparse.Namespace) -> int:
+    from ssc.local_identity import cmd_whitelist as annotate
 
-    signer = IdentitySigner()
-    action = args.action
-    skill_name = args.name
-
-    if action == "list":
-        # 列出白名单规则
-        rules = signer.get_whitelist(skill_name)
-        if not rules:
-            print(f"📭 {skill_name} 无白名单规则")
-        else:
-            print(f"📋 {skill_name} 白名单规则 ({len(rules)} 个):")
-            for rule in rules:
-                print(f"  - {rule}")
-        return 0
-
-    if action == "add":
-        if not args.rule:
-            print("❌ add 操作需要 --rule 参数")
-            return 1
-        try:
-            signer.add_whitelist_rule(skill_name, args.rule)
-            print(f"✅ 已添加白名单规则: {skill_name} -> {args.rule}")
-            return 0
-        except FileNotFoundError as e:
-            print(f"❌ {e}")
-            return 1
-
-    if action == "remove":
-        if not args.rule:
-            print("❌ remove 操作需要 --rule 参数")
-            return 1
-        try:
-            signer.remove_whitelist_rule(skill_name, args.rule)
-            print(f"✅ 已移除白名单规则: {skill_name} -> {args.rule}")
-            return 0
-        except FileNotFoundError as e:
-            print(f"❌ {e}")
-            return 1
-
-    print(f"❌ 未知操作: {action}")
-    return 1
+    return annotate(args)
 
 
-def cmd_watch(args) -> int:
-    """守护进程模式：每 30 分钟增量扫描未缓存 skill，检测新威胁."""
-    import time as _time
-    from ssc.loader import init_db
-    from ssc.scanner import EmbeddedProvider
-    from ssc.alerts import send_threat_alert, send_health_summary
+def cmd_watch(args: argparse.Namespace) -> int:
+    from ssc.watch import cmd_watch as watch
 
-    cfg = get_config()
-    interval = args.interval * 60  # 分钟转秒
-    conn = init_db()
-    provider = EmbeddedProvider(timeout=cfg.single_scan_timeout)
-    logger = get_logger('watch')
-
-    # 初始化通知配置
-    # Alert system is always available (in-process, no config needed)
-
-    if not provider.is_available():
-        logger.error('Security Gate 不可用: 内嵌引擎加载失败')
-        return 1
-
-    consecutive_clean = 0
-    _silence_until: dict[str, float] = {}  # key=f'{skill_name}:{rule_id}' → silence_until_timestamp
-    SILENCE_SECONDS = 6 * 3600  # 6小时
-    logger.info(f'SSC Watch 启动: 间隔 {args.interval} 分钟')
-    print(f'👁️ SSC Watch 启动: 每 {args.interval} 分钟增量扫描，Ctrl+C 停止')
-
-    try:
-        while True:
-            results = _run_watch_cycle(cfg, conn, provider)
-
-            if not results:
-                consecutive_clean += 1
-                if consecutive_clean >= 3:
-                    silenced = sum(1 for t in _silence_until.values() if _time.time() < t)
-                    suffix = f'（静默中威胁: {silenced} 个）' if silenced > 0 else ''
-                    print(f'✅ [{_time.strftime("%H:%M")}] 环境健康: 连续 {consecutive_clean} 次无新威胁{suffix}')
-                    consecutive_clean = 0
-                else:
-                    print(f'[{_time.strftime("%H:%M")}] 全部已缓存，跳过')
-            else:
-                print(f'[{_time.strftime("%H:%M")}] 扫描完成 {len(results)} 个 skill')
-                new_threats = [r for r in results if r.critical > 0 or r.high > 0]
-                if new_threats:
-                    consecutive_clean = 0
-                    for r in new_threats:
-                        if r.findings:
-                            for finding in r.findings:
-                                key = f'{r.name}:{finding.rule_id}'
-                                if key in _silence_until and _time.time() < _silence_until[key]:
-                                    logger.debug(f'告警已静默: {key}')
-                                else:
-                                    msg = f'🚨 [{_time.strftime("%H:%M")}] 新威胁: {r.name} [{finding.rule_id}] {finding.message[:80]}'
-                                    print(msg)
-                                    logger.warning(msg)
-                                    _silence_until[key] = _time.time() + SILENCE_SECONDS
-                                    # 发送通知
-                                    send_threat_alert(r.name, finding.severity if hasattr(finding, 'severity') else 'high', 1, finding.message[:200])
-                        else:
-                            msg = f'🚨 [{_time.strftime("%H:%M")}] 新威胁: {r.name} C={r.critical} H={r.high}'
-                            print(msg)
-                            logger.warning(msg)
-                            # 发送通知
-                            send_threat_alert(r.name, 'critical' if r.critical > 0 else 'high', r.critical + r.high)
-                else:
-                    consecutive_clean += 1
-                    if consecutive_clean >= 3:
-                        silenced = sum(1 for t in _silence_until.values() if _time.time() < t)
-                        suffix = f'（静默中威胁: {silenced} 个）' if silenced > 0 else ''
-                        print(f'✅ [{_time.strftime("%H:%M")}] 环境健康: 连续 {consecutive_clean} 次无新威胁{suffix}')
-                        consecutive_clean = 0
-                        # 发送健康摘要
-                        send_health_summary( len(results), 0, silenced, f'连续 {consecutive_clean} 次无新威胁')
-
-            _time.sleep(interval)
-    except KeyboardInterrupt:
-        print('\n🛑 SSC Watch 停止')
-        return 0
+    return watch(args)
 
 
 def cmd_feedback(args) -> int:
@@ -889,12 +673,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_quality.add_argument("--top", "-n", type=int, default=10, help="显示数量")
     p_quality.add_argument("--json", action="store_true", dest="json_output", help="JSON output")
 
+    p_catalog = sub.add_parser("catalog", help="登记已有本机技能目录（不安装、不运行）")
+    catalog_actions = p_catalog.add_subparsers(dest="action", required=True)
+    catalog_add = catalog_actions.add_parser("add", help="将目录加入索引")
+    catalog_add.add_argument("name")
+    catalog_add.add_argument("path", help="位于 SSC_SKILLS_DIR 内的目录或 SKILL.md")
+    catalog_add.add_argument("--category", default="uncategorized")
+    catalog_add.add_argument("--description", default="")
+    catalog_add.add_argument("--tag", action="append", default=[])
+    catalog_list = catalog_actions.add_parser("list", help="列出索引")
+    catalog_list.add_argument("--json", action="store_true", dest="json_output")
+
+    p_identity = sub.add_parser("identity", help="本机人工复核签发")
+    identity_actions = p_identity.add_subparsers(dest="action", required=True)
+    identity_issue = identity_actions.add_parser("issue", help="签发已复核的本机内容快照")
+    identity_issue.add_argument("name")
+    identity_issue.add_argument("--reviewed", action="store_true", help="确认已人工复核")
+    identity_issue.add_argument("--replace", action="store_true", help="明确替换已受信的旧本机卡")
+
     # verify
     p_verify = sub.add_parser("verify", help="身份证验证")
     p_verify.add_argument("name", help="Skill 名称")
 
     # status
-    sub.add_parser("status", help="系统状态")
+    p_status = sub.add_parser("status", help="索引、历史和最近增量检查状态")
+    p_status.add_argument("--json", action="store_true", dest="json_output")
 
     # doctor
     sub.add_parser("doctor", help="环境自检")
@@ -902,10 +705,12 @@ def build_parser() -> argparse.ArgumentParser:
     # web
     p_web = sub.add_parser("web", help="启动 Web 仪表盘")
     p_web.add_argument("--port", "-p", type=int, help="端口号")
-    p_web.add_argument("--regenerate-token", action="store_true", help="重新生成 Token")
-    p_web.add_argument("--revoke-token", metavar="TOKEN", help="吊销指定 Token")
-    p_web.add_argument("--revoke-all", action="store_true", help="吊销所有 Token")
-    p_web.add_argument("--list-tokens", action="store_true", help="列出所有 Token")
+    tokens = p_web.add_mutually_exclusive_group()
+    tokens.add_argument("--issue-token", "--regenerate-token", dest="regenerate_token",
+                        action="store_true", help="发放新的 Token（旧 Token 不会自动吊销）")
+    tokens.add_argument("--revoke-token", metavar="TOKEN", help="吊销指定 Token")
+    tokens.add_argument("--revoke-all", action="store_true", help="吊销所有 Token")
+    tokens.add_argument("--list-tokens", action="store_true", help="列出所有 Token（仅显示前缀）")
 
     # feedback
     p_feedback = sub.add_parser('feedback', help='路由反馈')
@@ -916,7 +721,8 @@ def build_parser() -> argparse.ArgumentParser:
     # watch
     p_watch = sub.add_parser('watch', help='守护进程增量扫描')
     p_watch.add_argument('--interval', '-i', type=int, default=30, help='扫描间隔（分钟，默认30）')
-    # Notifications via Web UI alert center (no config needed)
+    p_watch.add_argument("--once", action="store_true", help="执行一次增量检查后退出")
+    p_watch.add_argument("--json", action="store_true", dest="json_output", help="一次检查的 JSON 状态")
 
     # maintenance
     p_maint = sub.add_parser('maintenance', help='数据维护')
@@ -924,7 +730,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_maint.add_argument('--vacuum', '-v', action='store_true', help='执行 VACUUM')
 
     # whitelist
-    p_whitelist = sub.add_parser('whitelist', help='白名单管理')
+    p_whitelist = sub.add_parser('whitelist', help='管理签名复核备注（不抑制扫描）')
     p_whitelist.add_argument('action', choices=['add', 'remove', 'list'], help='操作')
     p_whitelist.add_argument('name', help='Skill 名称')
     p_whitelist.add_argument('--rule', '-r', help='规则 ID（add/remove 时必填）')
@@ -940,6 +746,15 @@ def main(argv: list[str] | None = None) -> int:
     if not args.command:
         parser.print_help()
         return 0
+
+    if args.command == "catalog":
+        from ssc.catalog import cmd_catalog
+
+        return cmd_catalog(args)
+    if args.command == "identity":
+        from ssc.local_identity import cmd_identity
+
+        return cmd_identity(args)
 
     commands = {
         "scan": cmd_scan,

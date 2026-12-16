@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ssc.catalog import read_catalog
 from ssc.config import get_config
 from ssc.models import SkillMeta
 from ssc.utils import get_logger
@@ -26,13 +27,9 @@ def load_index() -> list[SkillMeta]:
         logger.warning(f".index.json 不存在: {cfg.index_path}")
         return []
 
-    data = json.loads(cfg.index_path.read_text("utf-8-sig"))
-    if not isinstance(data, dict) or not isinstance(data.get("skills"), list):
-        raise ValueError("The index must be a JSON object with a skills list")
+    data = read_catalog(cfg.index_path)
     skills: list[SkillMeta] = []
     for entry in data["skills"]:
-        if not isinstance(entry, dict) or not all(isinstance(entry.get(k), str) for k in ("name", "path")):
-            raise ValueError("Each skill index entry must have a name and path")
         skills.append(SkillMeta(
             name=entry.get("name", ""),
             category=entry.get("category", "uncategorized"),
@@ -160,6 +157,11 @@ def init_db() -> sqlite3.Connection:
             created_at  REAL NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_feedback_skill ON feedback(skill_name);
+
+        CREATE TABLE IF NOT EXISTS watch_state (
+            id INTEGER PRIMARY KEY CHECK(id = 1),
+            report_json TEXT NOT NULL
+        );
     """)
     conn.commit()
 
@@ -285,6 +287,22 @@ def get_scan_history(
 
     columns = [d[0] for d in conn.execute("SELECT * FROM scan_history LIMIT 0").description]
     return [dict(zip(columns, row)) for row in rows]
+
+
+def get_watch_report(conn: sqlite3.Connection) -> dict | None:
+    """Read the last explicitly run watch cycle, if present."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='watch_state'").fetchone():
+        return None
+    row = conn.execute("SELECT report_json FROM watch_state WHERE id=1").fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def save_watch_report(conn: sqlite3.Connection, report: dict) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO watch_state (id, report_json) VALUES (1, ?)",
+        (json.dumps(report, ensure_ascii=False),),
+    )
+    conn.commit()
 
 
 def add_feedback(conn, skill_name, verdict, query_text='', source='cli') -> None:

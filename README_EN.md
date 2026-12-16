@@ -13,18 +13,19 @@
 
 **Self-Contained** — Security scanning engine built-in, no external skills or scripts needed, `git clone` and run
 
-**Zero Dependencies** — The core uses the Python standard library. SSC reads a supplied skill catalog; it does not discover, install, or execute skills.
+**Zero Dependencies** — The core uses the Python standard library. Explicitly register known local directories or read an existing compatible catalog. SSC does not install or execute skills.
 
 ---
 
 ## 🚀 Local workflow
 
-SSC reads a supplied catalog at `SSC_SKILLS_DIR/.index.json`; it does not automatically register skills. Start with an existing compatible catalog or create one as shown below. [The local walkthrough](docs/LOCAL_WORKFLOW.md) includes complete example input.
+Use `ssc catalog add NAME PATH` to explicitly register an existing local directory, or use an existing compatible `SSC_SKILLS_DIR/.index.json`. Registration does not scan or attest the skill. [The local walkthrough](docs/LOCAL_WORKFLOW.md) includes complete example input.
 
 1. Create `skills/reading-notes/SKILL.md` with ordinary notes and `skills/reading-notes/helper.py` with `label = "reading notes"`.
-2. Save `skills/.index.json` as UTF-8 with `{"skills":[{"name":"reading-notes","path":"reading-notes/SKILL.md","description":"Use to create reading notes","tags":["reading"]}]}`.
-3. Point `SSC_SKILLS_DIR` at that directory and `SSC_DATA_DIR` at a separate writable location. Install with `python -m pip install .` in your environment.
-4. Run `ssc scan --skill reading-notes --json`, `ssc scan --all --json`, `ssc route "reading notes" --json`, and `ssc quality --json`. A pass only means the scan finished without high or critical findings. Check file counts and layers. Docs-only input is not a completed code/config scan.
+2. Point `SSC_SKILLS_DIR` at that directory and `SSC_DATA_DIR` at a separate writable location. Install `python -m pip install .` in your environment.
+3. Run `ssc catalog add reading-notes reading-notes --tag reading`, `ssc scan --all --json`, `ssc route "reading notes" --json`, and `ssc quality --json`. Inspect coverage; no high or critical findings is not a trust decision. Docs-only input is not a completed code/config scan.
+4. Only after manually reviewing the skill, `ssc identity issue reading-notes --reviewed` can record its local content snapshot after a fresh covered scan. `ssc verify reading-notes` uses that local public key and checks the current indexed files. The certificate is not permission to run a skill.
+5. `ssc watch --once --json` leaves one measurable check; `ssc status --json` shows its last recorded result. Unchanged means no rescan. Local notices and acknowledgements survive restarts.
 
 The default core uses **26** regular expressions on supported code/config file types with deobfuscation preprocessing. Optional Bandit and Tree-sitter support static analysis for matching files. Other bundled components are not necessarily used by the default scan.
 
@@ -34,7 +35,7 @@ python -m pip check
 python -I scripts/check_optional.py
 ```
 
-The smoke check verifies optional imports and parses a plain assignment. It does not prove all optional components participated in scanning. Linux also needs `libmagic`; on Windows use a platform-compatible installation.
+The smoke check uses the installed SSC on ordinary source fixtures and verifies file counts for the integrated layers. It does not verify malicious-input detection or isolation. Linux also needs `libmagic`; on Windows use a platform-compatible installation.
 
 ---
 
@@ -58,7 +59,7 @@ docker compose build
 docker compose up -d --wait
 curl -fsS http://127.0.0.1:18861/health
 docker compose logs --tail 20 ssc
-docker compose exec ssc ssc web --regenerate-token
+docker compose exec ssc ssc web --issue-token
 
 # The full image is a CLI: it prints help by default, not a web service.
 docker build -f Dockerfile.full -t ssc:full .
@@ -92,7 +93,7 @@ python -m pytest tests/test_cli_entry.py tests/test_models.py tests/test_router.
 ## Usage boundaries
 
 - `/health` is liveness only. `ssc doctor` checks local setup, without scanning the catalog.
-- For the dashboard, run `ssc web --regenerate-token` and `ssc web` with the same data directory. Open the local root page and paste the token. Query-parameter auth remains for existing API clients; the page does not embed credentials and sends the token in the Authorization header.
+- For the dashboard, run `ssc web --issue-token` and `ssc web` with the same data directory. Open the local root page and paste the token. New tokens do not revoke previous ones. Query-parameter auth remains for existing API clients; the page does not embed credentials and sends the token in the Authorization header.
 - No findings is not a trust decision. Production exposure, real Agent integration, hostile inputs and isolation controls require separate evaluation.
 
 ---
@@ -127,7 +128,7 @@ ssc scan --skill example-skill
 ssc web --port 18861
 
 # Start daemon
-ssc watch --interval 30
+ssc watch --once --json  # one check; --interval 30 keeps running
 
 # Local diagnostics (requires a configured skill index)
 ssc doctor

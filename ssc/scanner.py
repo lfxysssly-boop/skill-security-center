@@ -103,7 +103,7 @@ class EmbeddedProvider:
 
         hash_check = data.get("hash_check", {})
         status = ScanStatus.PASSED
-        if scan.get("error") or scan.get("files_unreadable"):
+        if scan.get("error") or scan.get("files_unreadable") or scan.get("layer_errors"):
             status = ScanStatus.ERROR
         elif scan.get("critical", 0) > 0 or scan.get("high", 0) > 0:
             status = ScanStatus.FAILED
@@ -266,7 +266,8 @@ class CachedScanner:
             result = ScanResult(name=skill_name, status=ScanStatus.ERROR, scan={"error": str(exc)})
         else:
             cached = None if force else get_cached_scan(self._conn, skill_name)
-            if cached and cached.get("file_hash") == current_hash and cached.get("indexed_dir") == str(full_path):
+            if (cached and cached.get("file_hash") == current_hash and cached.get("indexed_dir") == str(full_path)
+                    and cached.get("scan", {}).get("coverage_version") == 2):
                 logger.info(f"缓存命中: {skill_name}")
                 return ScanResult(
                     name=skill_name,
@@ -299,6 +300,6 @@ class CachedScanner:
             medium=result.medium,
             low=result.low,
             duration=time.monotonic() - started,
-            error=result.scan.get("error", ""),
+            error=result.summary()["reason"],
         )
         return result

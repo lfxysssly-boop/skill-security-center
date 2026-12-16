@@ -285,43 +285,27 @@ def _get_codet5_analyzer():
 
 
 def get_layer_status():
-    """Return availability status of each scanning layer."""
-    layers = []
-    layers.append({"name": "regex", "available": True, "description": "Threat pattern regex scan (always available)"})
+    """Report what is detected and what is wired into ordinary directory scans."""
+    from importlib.util import find_spec
 
-    bandit_fn = _get_bandit()
-    layers.append({"name": "bandit", "available": bandit_fn is not None,
-                    "description": "Bandit AST deep scan"})
-
-    ts_fn = _get_tree_sitter()
-    layers.append({"name": "tree_sitter", "available": ts_fn is not None,
-                    "description": "Multi-language AST scan"})
-
-    binary_mod = _get_binary_checker()
-    layers.append({"name": "binary", "available": binary_mod is not None,
-                    "description": "Binary file detection (python-magic)"})
-
-    sc_mod = _get_supply_chain_checker()
-    layers.append({"name": "supply_chain", "available": sc_mod is not None,
-                    "description": "Supply chain verification"})
-
-    cp_mod = _get_code_patterns()
-    layers.append({"name": "code_patterns", "available": cp_mod is not None,
-                    "description": "Code pattern analysis"})
-
-    fe_mod = _get_function_extractor()
-    layers.append({"name": "function_extractor", "available": fe_mod is not None,
-                    "description": "Function extraction & analysis"})
-
-    cc_mod = _get_consistency_checker()
-    layers.append({"name": "consistency_checker", "available": cc_mod is not None,
-                    "description": "SKILL.md vs code consistency"})
-
-    ct_mod = _get_codet5_analyzer()
-    layers.append({"name": "codet5", "available": ct_mod is not None,
-                    "description": "CodeT5 semantic analysis"})
-
-    return layers
+    semantic = _get_codet5_analyzer()
+    model_files = semantic is not None and (semantic.MODEL_DIR / "all-MiniLM-L6-v2").is_dir()
+    standalone_semantic = model_files and find_spec("sentence_transformers") is not None
+    checks = (
+        ("regex", True, True, "Static code/config pattern checks"),
+        ("bandit", _get_bandit() is not None, True, "Optional Python AST component"),
+        ("tree_sitter", _get_tree_sitter() is not None, True, "Optional parser component"),
+        ("binary", _get_binary_checker() is not None, False, "Separate python-magic component"),
+        ("supply_chain", _get_supply_chain_checker() is not None, False, "Separate dependency review module"),
+        ("code_patterns", _get_code_patterns() is not None, False, "Separate code pattern module"),
+        ("function_extractor", _get_function_extractor() is not None, False, "Separate function extraction module"),
+        ("consistency_checker", _get_consistency_checker() is not None, False, "Separate documentation consistency module"),
+        ("codet5", bool(standalone_semantic), False, "Legacy name; detects local MiniLM prerequisites only, never loads a model"),
+    )
+    return [
+        {"name": name, "available": available, "integrated": integrated, "description": description}
+        for name, available, integrated, description in checks
+    ]
 
 
 def _normalize_severity(sev: str) -> str:
@@ -427,57 +411,41 @@ def scan_skill_dir(skill_dir):
             elif sev == "low":
                 low += 1
 
-    # --- Layer: Bandit AST ---
-    bandit_fn = _get_bandit()
-    if bandit_fn is not None:
+    layer_files = {"regex": files_scanned}
+    layer_errors = {}
+    for name, adapter in (("bandit", _get_bandit()), ("tree_sitter", _get_tree_sitter())):
+        if adapter is None:
+            continue
         try:
-            bandit_result = bandit_fn(skill_dir)
-            if bandit_result.get("available"):
-                layers_used.append("bandit")
-                for bf in bandit_result.get("findings", []):
-                    bf.setdefault("depth", "ast")
-                    bf.setdefault("layer", "bandit")
-                    bf["rule_id"] = bf.get("rule_id") or bf.get("rule", "")
-                    bf["message"] = bf.get("message") or bf.get("description", "")
-                    sev = _normalize_severity(bf.get("severity", "low"))
-                    bf["severity"] = sev
-                    all_findings.append(bf)
-                    if sev == "critical":
-                        critical += 1
-                    elif sev == "high":
-                        high += 1
-                    elif sev == "medium":
-                        medium += 1
-                    elif sev == "low":
-                        low += 1
+            optional = adapter(skill_dir)
+            if not optional.get("available"):
+                layer_errors[name] = "Component was detected but could not analyze files"
+                continue
+            if optional.get("errors"):
+                layer_errors[name] = f"{len(optional['errors'])} file(s) could not be analyzed"
+            count = optional.get("files_scanned", 0)
+            if count < 1:
+                continue
+            layer_files[name] = count
+            layers_used.append(name)
+            for finding in optional.get("findings", []):
+                finding.setdefault("depth", "ast")
+                finding.setdefault("layer", name)
+                finding["rule_id"] = finding.get("rule_id") or finding.get("rule", "")
+                finding["message"] = finding.get("message") or finding.get("description", "")
+                severity = _normalize_severity(finding.get("severity", "low"))
+                finding["severity"] = severity
+                all_findings.append(finding)
+                if severity == "critical":
+                    critical += 1
+                elif severity == "high":
+                    high += 1
+                elif severity == "medium":
+                    medium += 1
+                elif severity == "low":
+                    low += 1
         except Exception:
-            pass
-
-    # --- Layer: Tree-sitter AST ---
-    ts_fn = _get_tree_sitter()
-    if ts_fn is not None:
-        try:
-            ts_result = ts_fn(skill_dir)
-            if ts_result.get("available"):
-                layers_used.append("tree_sitter")
-                for tf in ts_result.get("findings", []):
-                    tf.setdefault("depth", "ast")
-                    tf.setdefault("layer", "tree_sitter")
-                    tf["rule_id"] = tf.get("rule_id") or tf.get("rule", "")
-                    tf["message"] = tf.get("message") or tf.get("description", "")
-                    sev = _normalize_severity(tf.get("severity", "low"))
-                    tf["severity"] = sev
-                    all_findings.append(tf)
-                    if sev == "critical":
-                        critical += 1
-                    elif sev == "high":
-                        high += 1
-                    elif sev == "medium":
-                        medium += 1
-                    elif sev == "low":
-                        low += 1
-        except Exception:
-            pass
+            layer_errors[name] = "Component analysis did not complete"
 
     return {
         "critical": critical,
@@ -488,6 +456,9 @@ def scan_skill_dir(skill_dir):
         "findings": all_findings,
         "skill_dir": str(skill_dir),
         "layers_used": layers_used,
+        "layer_files": layer_files,
+        "layer_errors": layer_errors,
+        "coverage_version": 2,
         "files_scanned": files_scanned,
         "files_unreadable": files_unreadable,
     }
@@ -524,6 +495,8 @@ def format_report(result, skill_name=""):
         for f in result["findings"][:20]:
             layer_tag = f" [{f['layer']}]" if f.get('layer') else ""
             lines.append(f"  [{f['severity']}] {f['file']}: {f.get('message', f.get('description', ''))}{layer_tag}")
+    if result.get("layer_errors"):
+        lines.append("Incomplete optional checks: " + ", ".join(result["layer_errors"]))
     lines.append(f"Core files read: {result['files_scanned']} (unreadable: {result['files_unreadable']})")
     return "\n".join(lines)
 
@@ -574,7 +547,7 @@ def _audit_catalog(json_mode):
         print(f"Catalog: {len(results)} skill(s)")
 
     return int(not results or any(
-        entry["scan"].get("error") or entry["scan"].get("files_unreadable")
+        entry["scan"].get("error") or entry["scan"].get("files_unreadable") or entry["scan"].get("layer_errors")
         or not entry["scan"].get("files_scanned") or entry["scan"].get("critical") or entry["scan"].get("high")
         for entry in results
     ))
@@ -600,8 +573,9 @@ def main():
         else:
             print("Scanning layers:")
             for layer in status:
-                mark = "ENABLED" if layer["available"] else "DISABLED"
-                print(f"  [{mark}] {layer['name']}: {layer['description']}")
+                mark = "Detected" if layer["available"] else "Not detected"
+                scope = "ordinary scan" if layer["integrated"] else "separate component"
+                print(f"  [{mark}; {scope}] {layer['name']}: {layer['description']}")
         return
 
     if args == ["--audit-all"]:
@@ -632,7 +606,8 @@ def main():
     result = scan_skill_dir(skill_dir)
 
     failed = (
-        result["critical"] or result["high"] or result["files_unreadable"] or not result["files_scanned"]
+        result["critical"] or result["high"] or result["files_unreadable"]
+        or result["layer_errors"] or not result["files_scanned"]
     )
     if json_mode:
         output = {"name": skill_name, "scan": result, "hash_check": {}}
