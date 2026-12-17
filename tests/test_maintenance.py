@@ -3,7 +3,10 @@
 import json
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
+
+import pytest
 
 from ssc.loader import cleanup_old_data, vacuum_db
 
@@ -191,3 +194,71 @@ def test_vacuum_preserves_data(tmp_path):
     count = conn.execute('SELECT COUNT(*) FROM t').fetchone()[0]
     assert count == 100
     conn.close()
+
+
+def test_vacuum_reclaims_pages_and_preserves_open_wal_connections(tmp_path):
+    db_path = tmp_path / "open-wal.db"
+    with closing(sqlite3.connect(db_path)) as conn, closing(sqlite3.connect(db_path)) as observer:
+        assert conn.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, payload BLOB)")
+        conn.executemany("INSERT INTO items VALUES (?, zeroblob(8192))", [(i,) for i in range(16)])
+        conn.execute("DELETE FROM items WHERE id != 1")
+        conn.commit()
+        assert conn.execute("PRAGMA freelist_count").fetchone()[0] > 0
+        assert observer.execute("SELECT id FROM items").fetchall() == [(1,)]
+
+        vacuum_db(conn)
+
+        assert conn.execute("PRAGMA freelist_count").fetchone() == (0,)
+        assert observer.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        observer.execute("INSERT INTO items VALUES (2, X'02')")
+        observer.commit()
+        assert conn.execute("SELECT id FROM items ORDER BY id").fetchall() == [(1,), (2,)]
+
+    with closing(sqlite3.connect(db_path)) as reopened:
+        assert reopened.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert reopened.execute("SELECT id FROM items ORDER BY id").fetchall() == [(1,), (2,)]
+
+
+def test_vacuum_does_not_commit_or_rollback_caller_transaction(tmp_path):
+    with closing(sqlite3.connect(tmp_path / "transaction.db")) as conn:
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+        conn.execute("INSERT INTO items VALUES (1)")
+        assert conn.in_transaction
+
+        with pytest.raises(sqlite3.OperationalError, match="transaction"):
+            vacuum_db(conn)
+
+        assert conn.in_transaction
+        assert conn.execute("SELECT id FROM items").fetchall() == [(1,)]
+        conn.rollback()
+        assert conn.execute("SELECT id FROM items").fetchall() == []
+
+
+def test_maintenance_reports_vacuum_write_lock_without_traceback(tmp_path, monkeypatch, capsys):
+    from ssc import loader
+    from ssc.cli import main
+    from ssc.config import Config
+
+    cfg = Config(data_dir=tmp_path)
+    monkeypatch.setattr(loader, "get_config", lambda: cfg)
+    conn = loader.init_db()
+    conn.execute("PRAGMA busy_timeout = 0")
+    monkeypatch.setattr(loader, "init_db", lambda: conn)
+
+    with closing(conn), closing(sqlite3.connect(cfg.db_path)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute(
+            "INSERT INTO scan_history (skill_name, status, scanned_at) VALUES (?, ?, ?)",
+            ("ordinary-skill", "passed", time.time()),
+        )
+        assert main(["maintenance", "--vacuum"]) == 1
+        captured = capsys.readouterr()
+        assert "VACUUM 失败" in captured.err
+        assert "locked" in captured.err.lower()
+        assert "维护完成" not in captured.out
+        assert writer.in_transaction
+        writer.commit()
+
+    with closing(sqlite3.connect(cfg.db_path)) as reopened:
+        assert reopened.execute("SELECT skill_name FROM scan_history").fetchall() == [("ordinary-skill",)]

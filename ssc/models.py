@@ -117,6 +117,32 @@ class ScanResult:
         """所有级别问题总数."""
         return self.critical + self.high + self.medium + self.low
 
+    def summary(self) -> dict[str, Any]:
+        """Structured, non-verdict summary shared by CLI and Web readers."""
+        reason = self.scan.get("error", "")
+        if self.scan.get("files_unreadable"):
+            reason = "Some supported files could not be read"
+        elif self.scan.get("layer_errors"):
+            reason = "Incomplete checks: " + ", ".join(self.scan["layer_errors"])
+        elif not reason and self.status == ScanStatus.SKIPPED:
+            reason = "No supported code or configuration files were read"
+        return {
+            "skill": self.name,
+            "status": self.status.value,
+            "critical": self.critical,
+            "high": self.high,
+            "medium": self.medium,
+            "low": self.low,
+            "total_issues": self.total_issues,
+            "files_scanned": self.scan.get("files_scanned", 0),
+            "files_unreadable": self.scan.get("files_unreadable", 0),
+            "layers_used": self.layers_used,
+            "layer_files": self.scan.get("layer_files", {}),
+            "layer_errors": self.scan.get("layer_errors", {}),
+            "source": self.source,
+            "reason": reason,
+        }
+
     @property
     def threat_level(self) -> ThreatLevel:
         """根据问题严重程度推断威胁等级."""

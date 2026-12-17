@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ssc.catalog import read_catalog
 from ssc.config import get_config
 from ssc.models import SkillMeta
 from ssc.utils import get_logger
@@ -26,13 +27,13 @@ def load_index() -> list[SkillMeta]:
         logger.warning(f".index.json 不存在: {cfg.index_path}")
         return []
 
-    data = json.loads(cfg.index_path.read_text("utf-8"))
+    data = read_catalog(cfg.index_path)
     skills: list[SkillMeta] = []
-    for entry in data.get("skills", []):
+    for entry in data["skills"]:
         skills.append(SkillMeta(
             name=entry.get("name", ""),
             category=entry.get("category", "uncategorized"),
-            path=entry.get("path", ""),
+            path=entry["path"].replace("\\", "/"),
             description=entry.get("description", ""),
             tags=entry.get("tags", []),
             use_count=entry.get("use_count", 0),
@@ -156,6 +157,11 @@ def init_db() -> sqlite3.Connection:
             created_at  REAL NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_feedback_skill ON feedback(skill_name);
+
+        CREATE TABLE IF NOT EXISTS watch_state (
+            id INTEGER PRIMARY KEY CHECK(id = 1),
+            report_json TEXT NOT NULL
+        );
     """)
     conn.commit()
 
@@ -283,6 +289,22 @@ def get_scan_history(
     return [dict(zip(columns, row)) for row in rows]
 
 
+def get_watch_report(conn: sqlite3.Connection) -> dict | None:
+    """Read the last explicitly run watch cycle, if present."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='watch_state'").fetchone():
+        return None
+    row = conn.execute("SELECT report_json FROM watch_state WHERE id=1").fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def save_watch_report(conn: sqlite3.Connection, report: dict) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO watch_state (id, report_json) VALUES (1, ?)",
+        (json.dumps(report, ensure_ascii=False),),
+    )
+    conn.commit()
+
+
 def add_feedback(conn, skill_name, verdict, query_text='', source='cli') -> None:
     """写入路由反馈."""
     conn.execute(
@@ -353,22 +375,8 @@ def cleanup_old_data(conn, retention_days=90, archive_dir=None) -> dict:
     return result
 
 
-def vacuum_db(conn) -> None:
-    """执行 SQLite VACUUM（原子方式：临时文件成功后 replace 回原位）."""
-    import os
-
-    db_path = conn.execute('PRAGMA database_list').fetchone()[2]
-    if not db_path:
-        return
-
-    tmp_path = db_path + '.vacuum_tmp'
-    try:
-        # 在临时文件上 VACUUM
-        conn.execute(f"VACUUM INTO '{tmp_path}'")
-        # 成功后替换原文件
-        os.replace(tmp_path, db_path)
-    except Exception:
-        # 清理临时文件
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
-        raise
+def vacuum_db(conn: sqlite3.Connection) -> None:
+    """在无未提交事务的连接上压缩文件数据库，由 SQLite 管理锁和日志。"""
+    db_path = conn.execute("PRAGMA database_list").fetchone()[2]
+    if db_path:
+        conn.execute("VACUUM")

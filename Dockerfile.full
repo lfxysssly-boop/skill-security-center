@@ -1,23 +1,20 @@
-# Docker 全量增强模式验证
-FROM python:3.12-slim
-
-WORKDIR /app
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    libmagic1 \
-    && rm -rf /var/lib/apt/lists/*
-
+FROM python:3.12-slim AS builder
+WORKDIR /src
+COPY pyproject.toml README.md LICENSE ./
 COPY ssc/ ./ssc/
-COPY pyproject.toml .
-COPY requirements-full.txt .
-RUN mkdir -p data/keys data/registry
+RUN python -m pip wheel --no-cache-dir --no-deps --wheel-dir /wheels .
 
-RUN pip install --no-cache-dir "pip<24" "setuptools<75" wheel
-RUN pip install --no-cache-dir .
-RUN pip install --no-cache-dir -r requirements-full.txt
-
-RUN python -m ssc doctor || true
-RUN find . -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true && \
-    find . -type f -name "*.pyc" -delete 2>/dev/null || true
-
-CMD ["python", "-m", "ssc", "doctor"]
+FROM python:3.12-slim
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends libmagic1 \
+    && rm -rf /var/lib/apt/lists/*
+COPY requirements-full.txt ./
+COPY --from=builder /wheels/ /wheels/
+RUN python -m pip install --no-cache-dir --only-binary=:all: -r requirements-full.txt /wheels/*.whl \
+    && python -m pip check \
+    && mkdir -p data/keys data/registry \
+    && chown -R 10001:10001 /app/data
+ENV HOME=/app/data SSC_SKILLS_DIR=/app/skills SSC_DATA_DIR=/app/data PYTHONDONTWRITEBYTECODE=1
+USER 10001:10001
+# No user skill index is bundled. Run doctor explicitly on configured data.
+CMD ["ssc", "--help"]

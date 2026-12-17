@@ -1,27 +1,14 @@
-# 排除不需要的文件和目录
-.git
-.gitignore
-.pytest_cache
-__pycache__
-*.pyc
-*.pyo
-.venv
-venv
-.env
-.env.*
-# tests/ (needed for Docker build stage)
-docs/
-scripts/
-data/*.db
-data/*.db-wal
-data/*.db-shm
-*.md
+# Only package sources, build metadata and the optional manifest belong here.
+*
+!pyproject.toml
 !README.md
-LICENSE
-CONTRIBUTING.md
-.dockerignore
-deploy.sh
-scan-image.sh
-ssc.bat
-ssc.sh
-run_tests.sh
+!LICENSE
+!requirements-full.txt
+!ssc/
+ssc/**/__pycache__/
+ssc/**/*.py[co]
+ssc/**/*.db*
+ssc/**/*.log
+ssc/**/*.key
+ssc/**/*.pem
+ssc/**/.env*

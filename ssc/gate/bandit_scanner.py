@@ -10,8 +10,6 @@ Bandit Scanner — AST 深度安全扫描
 
 import json
 import sys
-import tempfile
-import os
 from pathlib import Path
 
 try:
@@ -44,84 +42,58 @@ def scan_with_bandit(skill_dir: Path) -> dict:
             "files_scanned": 0,
         }
 
-    # 收集 Python 文件
-    py_files = []
-    for f in sorted(skill_dir.rglob("*.py")):
-        if any(part in SKIP_DIRS for part in f.parts):
-            continue
-        if f.name in SKIP_FILES:
-            continue
-        py_files.append(str(f))
-
-    if not py_files:
-        return {
-            "available": True,
-            "findings": [],
-            "files_scanned": 0,
-        }
-
     findings = []
-
-    # 逐文件扫描（Bandit 对单文件更稳定）
-    for py_file in py_files:
+    errors = []
+    files_scanned = 0
+    for path in sorted(skill_dir.rglob("*.py")):
+        relative = path.relative_to(skill_dir)
+        if (any(part in SKIP_DIRS for part in relative.parts) or path.name in SKIP_FILES
+                or path.is_symlink() or not path.is_file()):
+            continue
         try:
-            file_findings = _scan_single_file(py_file, skill_dir)
-            findings.extend(file_findings)
-        except Exception as e:
-            pass  # 单个文件扫描失败不阻塞整体
+            findings.extend(_scan_single_file(str(path), skill_dir))
+            files_scanned += 1
+        except Exception:
+            errors.append(relative.as_posix())
 
-    # 按严重级别排序
     severity_order = {"HIGH": 0, "MEDIUM": 1, "LOW": 2, "UNDEFINED": 3}
-    findings.sort(key=lambda x: severity_order.get(x.get("severity", "UNDEFINED"), 99))
-
+    findings.sort(key=lambda x: severity_order.get(x["severity"], 99))
     return {
         "available": True,
         "findings": findings,
-        "files_scanned": len(py_files),
-        "critical": sum(1 for f in findings if f.get("severity") == "HIGH"),
-        "high": sum(1 for f in findings if f.get("severity") == "MEDIUM"),
-        "medium": sum(1 for f in findings if f.get("severity") == "LOW"),
-        "low": 0,
+        "files_scanned": files_scanned,
+        "errors": errors,
+        "critical": 0,
+        "high": sum(f["severity"] == "HIGH" for f in findings),
+        "medium": sum(f["severity"] == "MEDIUM" for f in findings),
+        "low": sum(f["severity"] == "LOW" for f in findings),
     }
 
 
 def _scan_single_file(filepath: str, skill_dir: Path) -> list:
-    """扫描单个 Python 文件"""
+    """Read Bandit's public result and skip APIs; never include source snippets."""
+    manager = bandit_manager.BanditManager(bandit_config.BanditConfig(), agg_type="file")
+    manager.discover_files([filepath], None)
+    manager.run_tests()
+    if manager.get_skipped():
+        raise ValueError("Bandit did not analyze the file")
+
+    relative = Path(filepath).relative_to(skill_dir).as_posix()
     findings = []
-
-    try:
-        # 创建 Bandit manager
-        b_mgr = bandit_manager.BanditManager(
-            bandit_config.BanditConfig(),
-            agg_type="file"
-        )
-
-        # 设置只扫描这一个文件
-        b_mgr.discover_files([filepath], None)
-        b_mgr.run_tests()
-
-        # 提取结果
-        for test in b_mgr.test_set:
-            for result in test.results:
-                rel_path = os.path.relpath(result.filename, str(skill_dir))
-                finding = {
-                    "file": rel_path,
-                    "line": result.lineno,
-                    "rule": result.test_id,
-                    "rule_name": result.test,
-                    "severity": result.severity,
-                    "confidence": result.confidence,
-                    "description": result.issue_text,
-                    "context": result.get_code().strip()[:120] if hasattr(result, 'get_code') else "",
-                    "depth": "ast",
-                    "more_info": result.more_info if hasattr(result, 'more_info') else "",
-                }
-                findings.append(finding)
-
-    except Exception:
-        pass
-
+    for issue in manager.get_issue_list():
+        item = issue.as_dict(with_code=False)
+        findings.append({
+            "file": relative,
+            "line": item["line_number"] or 0,
+            "rule": item["test_id"],
+            "rule_name": item["test_name"],
+            "severity": item["issue_severity"],
+            "confidence": item["issue_confidence"],
+            "description": item["issue_text"],
+            "depth": "ast",
+        })
     return findings
+
 
 
 def format_bandit_report(result: dict, skill_name: str = "") -> str:
@@ -136,8 +108,10 @@ def format_bandit_report(result: dict, skill_name: str = "") -> str:
 
     lines.append(f"📄 扫描文件: {result['files_scanned']} 个")
 
+    if result.get("errors"):
+        lines.append(f"⚠️ {len(result['errors'])} 个文件未能完成分析")
     if not result["findings"]:
-        lines.append("✅ 未发现安全问题")
+        lines.append("没有可报告的发现；请核对实际读取文件数与错误")
         return "\n".join(lines)
 
     lines.append("")
@@ -163,13 +137,13 @@ def format_bandit_report(result: dict, skill_name: str = "") -> str:
 
     lines.append("━" * 40)
     total = len(result["findings"])
-    high = result.get("critical", 0)
+    high = result.get("high", 0)
     if high > 0:
         lines.append(f"⛔ 建议: {high} 个高危问题，不建议安装")
     elif total > 0:
         lines.append(f"⚠️ 建议: {total} 个问题，谨慎评估")
     else:
-        lines.append("✅ 建议: 安全")
+        lines.append("无发现不等于安全")
 
     return "\n".join(lines)
 
